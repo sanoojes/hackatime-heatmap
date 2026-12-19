@@ -12,19 +12,20 @@ impl Palette {
     }
 
     pub fn calculate_color(&self, value: u32, max: u32, ranges: &[u32]) -> Color {
-        let level = if value < 60 {
-            0
+        if value < 60 || max == 0 || ranges.len() < 3 {
+            return self.get_color(0);
+        }
+
+        let scaled = u64::from(value) * 100;
+        let max = u64::from(max);
+        let level = if scaled >= u64::from(ranges[0]) * max {
+            4
+        } else if scaled >= u64::from(ranges[1]) * max {
+            3
+        } else if scaled >= u64::from(ranges[2]) * max {
+            2
         } else {
-            let ratio = value as f32 / max as f32;
-            if ratio >= ranges[0] as f32 / 100.0 {
-                4
-            } else if ratio >= ranges[1] as f32 / 100.0 {
-                3
-            } else if ratio >= ranges[2] as f32 / 100.0 {
-                2
-            } else {
-                1
-            }
+            1
         };
         self.get_color(level)
     }

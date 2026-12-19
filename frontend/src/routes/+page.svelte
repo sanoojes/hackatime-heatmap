@@ -37,7 +37,7 @@
 	const initialSnakeColor = urlParams.get('snake_color') || defaults.snakeColor;
 	const initialSpeed = Number(urlParams.get('speed')) || defaults.speed;
 	const initialDotSize = Number(urlParams.get('dot_size')) || defaults.dotSize;
-	const baseUrl = import.meta.env.PROD ? 'https://heatmap.shymike.dev' : 'http://localhost:8282';
+	const baseUrl = import.meta.env.PROD ? 'https://hackatime-heatmap-preview.sanooj.uk' : 'http://localhost:8282';
 	const debounceMs = 100;
 
 	let graphType: GraphType = $state(initialGraphType);
@@ -311,7 +311,20 @@
 </script>
 
 <div class="min-h-screen bg-base transition-colors duration-500 ease-in-out">
-	<div class="mx-auto max-w-4xl space-y-6 p-6">
+<div class="h-8 w-full bg-blue-50 dark:bg-slate-900 text-red-400 dark:text-red-300 border-b border-red-200 dark:border-red-900/60 px-3 flex items-center justify-center gap-2 text-xs">
+  <span class="truncate">
+    This is only for preview
+    <a
+      href="https://github.com/ImShyMike/hackatime-heatmap/pull/1"
+      target="_blank"
+      rel="noopener noreferrer"
+      class="underline font-medium hover:text-red-500 dark:hover:text-red-200"
+    >
+      https://github.com/ImShyMike/hackatime-heatmap/pull/1
+    </a>
+    — it will be taken down after it.
+  </span>
+</div><div class="mx-auto max-w-4xl space-y-6 p-6">
 		<div class="mb-3 flex items-center justify-between">
 			<h1 class="text-3xl font-bold text-text transition-colors duration-500 ease-in-out">
 				Hackatime Heatmap
@@ -625,7 +638,7 @@
 							id="custom-year"
 							type="number"
 							bind:value={customYear}
-							min="2000"
+							min="2010"
 							max="2100"
 							class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
 						/>

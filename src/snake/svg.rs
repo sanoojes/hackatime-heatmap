@@ -33,7 +33,7 @@ struct LivingCell {
 
 // Restricts CSS color values to hex or named colors to prevent style/SVG injection.
 #[must_use]
-pub(crate) fn sanitize_css_color(color: &str) -> &str {
+pub(crate) fn validate_css_color(color: &str) -> Option<&str> {
     let trimmed = color.trim();
     let valid_hex = trimmed.strip_prefix('#').is_some_and(|hex| {
         matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
@@ -42,11 +42,12 @@ pub(crate) fn sanitize_css_color(color: &str) -> &str {
         && trimmed.len() <= 32
         && trimmed.bytes().all(|b| b.is_ascii_alphabetic());
 
-    if valid_hex || valid_name {
-        trimmed
-    } else {
-        "#7c3aed"
-    }
+    (valid_hex || valid_name).then_some(trimmed)
+}
+
+#[must_use]
+pub(crate) fn sanitize_css_color(color: &str) -> &str {
+    validate_css_color(color).unwrap_or("#7c3aed")
 }
 
 fn write_snake_part_keyframes(

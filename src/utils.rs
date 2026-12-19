@@ -1,6 +1,5 @@
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::{HeaderMap, HeaderValue, header};
 use chrono::Datelike;
-use reqwest::header;
 
 use crate::time::human_time;
 
@@ -8,11 +7,14 @@ use crate::CACHE_HEADER;
 
 pub fn build_headers(content_type: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_str(content_type).unwrap(),
-    );
+    let content_type = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(header::CACHE_CONTROL, CACHE_HEADER);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     headers
 }
 
@@ -36,22 +38,27 @@ pub fn format_cell_label(date: &chrono::NaiveDate, seconds: u32) -> String {
     }
 }
 
-pub fn validate_ranges(ranges_str: &str) -> Result<Vec<u32>, String> {
-    let ranges = ranges_str
-        .split(',')
-        .filter_map(|s| s.trim().parse::<u32>().ok())
-        .collect::<Vec<u32>>();
-
-    if ranges.len() != 3 {
+pub fn validate_ranges(ranges_str: &str) -> Result<[u32; 3], String> {
+    let parts: Vec<&str> = ranges_str.split(',').collect();
+    if parts.len() != 3 {
         return Err("Invalid ranges parameter, must be three comma-separated integers".to_string());
     }
+
+    let mut ranges = [0u32; 3];
+    for (slot, part) in ranges.iter_mut().zip(parts) {
+        let value = part.trim().parse::<u32>().map_err(|_| {
+            "Invalid ranges parameter, must be three comma-separated integers".to_string()
+        })?;
+        if value > 100 {
+            return Err("Invalid ranges parameter, values must be within 0 and 100".to_string());
+        }
+        *slot = value;
+    }
+
     if !(ranges[0] > ranges[1] && ranges[1] > ranges[2] && ranges[2] > 0) {
         return Err(
             "Invalid ranges parameter, must be three descending positive integers".to_string(),
         );
-    }
-    if ranges[0] > 100 || ranges[1] > 100 || ranges[2] > 100 {
-        return Err("Invalid ranges parameter, values must be within 0 and 100".to_string());
     }
 
     Ok(ranges)

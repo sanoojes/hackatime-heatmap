@@ -1,0 +1,6 @@
+{
+  "name": "materiaq-workspace",
+  "private": true,
+  "workspaces": ["frontend"],
+  "packageManager": "bun@1.4.2"
+}
