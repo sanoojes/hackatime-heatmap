@@ -284,7 +284,6 @@ impl FetchUserSpansError {
 
 type DayBuckets = HashMap<NaiveDate, u32>;
 
-#[inline(always)]
 fn embed_page(svg: &str, standalone: bool) -> String {
     if !standalone {
         return svg.to_string();

@@ -7,6 +7,13 @@
       "source": "JuliusBrussee/caveman",
       "sourceType": "github"
     },
+    "formisch": {
+      "commit": "ea150d8fc3a856801256308b3a83ed79cb3ff3a4",
+      "computedHash": "eaba41ef4fc50162e7552d9463561847c4f8427519af1a4343d53b33513246fe",
+      "skillPath": "skills/formisch/SKILL.md",
+      "source": "open-circle/agent-skills",
+      "sourceType": "github"
+    },
     "rust-best-practices": {
       "commit": "7bb6475737811c4e20d6cee177d582b091ad44e0",
       "computedHash": "7e12e68aa50152eb7ba9ea1f88ca5380c846ea0175f8ab6788bb79b7faf12ca0",
@@ -19,6 +26,41 @@
       "computedHash": "df23e2827245d1e3128c698319ab88fbda0837053ba5d91ef08df8e4bb3211f7",
       "skillPath": "skills/security-audit/SKILL.md",
       "source": "cloudflare/security-audit-skill",
+      "sourceType": "github"
+    },
+    "shadcn-svelte": {
+      "commit": "bca34ee5996de4a66df8be376961b09a1d95cdb2",
+      "computedHash": "22a09d8fa8f7278d23467b167aed562b24810e1fee34da9cb2955375f8613cbf",
+      "skillPath": "skills/shadcn-svelte/SKILL.md",
+      "source": "huntabyte/shadcn-svelte",
+      "sourceType": "github"
+    },
+    "svelte-code-writer": {
+      "commit": "32e081d9b0e5f444bbdfda1cdad6a67a57275692",
+      "computedHash": "8eccb2e23091d482aeaca1c95db6c5aa34d055ac2d0c9797efbbecbe5a8e4fd0",
+      "skillPath": "tools/skills/svelte-code-writer/SKILL.md",
+      "source": "sveltejs/ai-tools",
+      "sourceType": "github"
+    },
+    "svelte-core-bestpractices": {
+      "commit": "32e081d9b0e5f444bbdfda1cdad6a67a57275692",
+      "computedHash": "32070b91f54f92dba3f6e1739d82bf944c14e7a4a75cfe609a59bf1117c34338",
+      "skillPath": "tools/skills/svelte-core-bestpractices/SKILL.md",
+      "source": "sveltejs/ai-tools",
+      "sourceType": "github"
+    },
+    "svelte-mcp-feedback": {
+      "commit": "32e081d9b0e5f444bbdfda1cdad6a67a57275692",
+      "computedHash": "f2b1f2873f394611c8c39567e982523c6dbf9a018125f92a3fb501eeca027248",
+      "skillPath": "tools/skills/svelte-mcp-feedback/SKILL.md",
+      "source": "sveltejs/ai-tools",
+      "sourceType": "github"
+    },
+    "valibot": {
+      "commit": "ea150d8fc3a856801256308b3a83ed79cb3ff3a4",
+      "computedHash": "5792dc3f1fe0d09b69be700a75b3ea643ce7ed97fba659082f5da2f7f024ea12",
+      "skillPath": "skills/valibot/SKILL.md",
+      "source": "open-circle/agent-skills",
       "sourceType": "github"
     }
   },

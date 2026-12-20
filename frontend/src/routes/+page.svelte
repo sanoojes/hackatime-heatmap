@@ -1,897 +1,1176 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { goto } from "$app/navigation";
+	import { page } from "$app/state";
+	import { mode, toggleMode } from "mode-watcher";
+	import {
+		createForm,
+		Field as FormField,
+		Form,
+		getInput,
+		isValid,
+		reset,
+		setInput,
+		type FieldElementProps,
+		type SubmitHandler,
+	} from "@formisch/svelte";
+	import type { HTMLInputTypeAttribute } from "svelte/elements";
+	import * as v from "valibot";
 
-	import SyntaxHighlight from '$lib/SyntaxHighlight.svelte';
-	import RangeSlider from 'svelte-range-slider-pips';
+	import CodeSnippet from "#lib/CodeSnippet.svelte";
+	import * as Empty from "#lib/components/ui/empty/index.js";
+	import * as Field from "#lib/components/ui/field/index.js";
+	import * as Select from "#lib/components/ui/select/index.js";
+	import * as ToggleGroup from "#lib/components/ui/toggle-group/index.js";
+	import { Checkbox } from "#lib/components/ui/checkbox/index.js";
+	import { Button } from "#lib/components/ui/button/index.js";
+	import {
+		Card,
+		CardContent,
+		CardDescription,
+		CardHeader,
+		CardTitle,
+	} from "#lib/components/ui/card/index.js";
+	import { Input } from "#lib/components/ui/input/index.js";
+	import { Separator } from "#lib/components/ui/separator/index.js";
+	import { Skeleton } from "#lib/components/ui/skeleton/index.js";
+	import IconMoon from "@tabler/icons-svelte/icons/moon";
+	import IconSun from "@tabler/icons-svelte/icons/sun";
+	import {
+		FIXED_THEMES,
+		HeatmapSettingsSchema,
+		RangesObjectSchema,
+		SNAKE_DEFAULT_CELL_SIZE,
+		type FixedTheme,
+		type GraphType,
+		type HeatmapSettingsInput,
+		type HeatmapSettingsOutput,
+		type Palette,
+		type ThemeMode,
+		type YearMode,
+	} from "#lib/schemas/heatmap-settings.js";
 
-	type Theme = 'light' | 'dark' | '' | 'catppuccin' | 'catppuccin_dark' | 'catppuccin_light';
-	type PageTheme = 'light' | 'dark';
-	type Mode = 'simple' | 'theme-aware';
-	type ConfigMode = 'simple' | 'advanced';
-	type GraphType = 'heatmap' | 'snake';
-	type YearMode = '' | 'current' | 'custom';
+	type PageTheme = "light" | "dark";
+	type PreviewState = "idle" | "loading" | "ready" | "error";
+	type SelectOption = { value: string; label: string };
+	type InputOptions = {
+		type?: HTMLInputTypeAttribute;
+		min?: number;
+		max?: number;
+		step?: number;
+		placeholder?: string;
+		readonly?: boolean;
+		autocomplete?: "off";
+		spellcheck?: boolean;
+		class?: string;
+	};
+	type PreviewRequest = {
+		url: string;
+		standaloneUrl: string;
+		graphType: GraphType;
+		revision: number;
+	};
+	type ResettableField =
+		| "customYear"
+		| "timezone"
+		| "padding"
+		| "rounding"
+		| "dotSize"
+		| "speed"
+		| "snakeColor";
 
-	const defaults = {
-		graphType: 'heatmap' as GraphType,
-		mode: 'theme-aware' as Mode,
-		theme: '' as Theme,
-		timezone: 'UTC',
-		cellSize: 10,
-		snakeCellSize: 14,
-		dotSize: 10,
-		speed: 120,
-		snakeColor: '#7c3aed',
-		padding: 3,
-		rounding: 20,
-		labels: false,
-		ranges: [70, 30, 10],
-		yearMode: '' as YearMode,
-		customYear: new Date().getFullYear()
+	const yearOptions: SelectOption[] = [
+		{ value: "recent", label: "Last 365 days" },
+		{ value: "current", label: "This calendar year" },
+		{ value: "custom", label: "Choose a year" },
+	];
+	const themeOptions: SelectOption[] = [
+		{ value: "adaptive", label: "Follow viewer theme" },
+		{ value: "fixed", label: "Use one theme" },
+	];
+	const adaptivePaletteOptions: SelectOption[] = [
+		{ value: "github", label: "GitHub" },
+		{ value: "catppuccin", label: "Catppuccin" },
+	];
+	const fixedPaletteOptions: SelectOption[] = [
+		{ value: "dark", label: "GitHub dark" },
+		{ value: "light", label: "GitHub light" },
+		{ value: "catppuccin_dark", label: "Catppuccin Mocha" },
+		{ value: "catppuccin_light", label: "Catppuccin Latte" },
+	];
+
+	const previewFrameClass =
+		"flex min-h-48 items-center justify-center rounded-md border border-border bg-background p-4 sm:min-h-64";
+
+	const apiOrigin = import.meta.env.PROD
+		? "https://hackatime-heatmap-preview.sanooj.uk"
+		: "http://localhost:8282";
+
+	const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+	const schemaDefaults = {
+		...v.getDefaults(HeatmapSettingsSchema),
+		ranges: v.getDefaults(RangesObjectSchema),
+	};
+	const defaultOutput = v.parse(HeatmapSettingsSchema, schemaDefaults);
+
+	const defaultCellSize = (type: GraphType) =>
+		type === "snake" ? SNAKE_DEFAULT_CELL_SIZE : defaultOutput.cellSize;
+
+	const paramOrDefault = (value: string | null, fallback: string) =>
+		value?.trim() || fallback;
+
+	const isFixedTheme = (value: string | null): value is FixedTheme =>
+		FIXED_THEMES.includes(value as FixedTheme);
+
+	const formatRanges = (ranges: HeatmapSettingsOutput["ranges"]) =>
+		`${ranges.high},${ranges.mid},${ranges.low}`;
+
+	const matchesDefaults = (
+		current: unknown,
+		defaults: Record<string, unknown>,
+	): boolean =>
+		typeof current === "object" &&
+		current !== null &&
+		Object.entries(defaults).every(([key, value]) => {
+			const next = (current as Record<string, unknown>)[key];
+			return value && typeof value === "object"
+				? matchesDefaults(next, value as Record<string, unknown>)
+				: next === value;
+		});
+
+	const initialParams = page.url.searchParams;
+	const themeParam = initialParams.get("theme");
+	const initialGraphType: GraphType =
+		initialParams.get("type") === "snake" ||
+		page.url.pathname.endsWith("/snake")
+			? "snake"
+			: schemaDefaults.graphType;
+	const initialFixedTheme = isFixedTheme(themeParam) ? themeParam : undefined;
+	const initialYear = initialParams.get("year")?.trim() ?? "";
+	const initialYearMode: YearMode =
+		initialYear === "current"
+			? "current"
+			: initialYear
+				? "custom"
+				: schemaDefaults.yearMode;
+
+	const rawRanges = initialParams.get("ranges")?.trim();
+	const rangeParts = rawRanges
+		? rawRanges.split(",").map((part) => part.trim())
+		: null;
+	const initialRanges = rangeParts
+		? {
+				high: rangeParts[0] ?? "",
+				mid: rangeParts[1] ?? "",
+				low: rangeParts[2] ?? "",
+			}
+		: schemaDefaults.ranges;
+
+	const initialInput: HeatmapSettingsInput = {
+		...schemaDefaults,
+		graphType: initialGraphType,
+		id: paramOrDefault(initialParams.get("id"), schemaDefaults.id),
+		yearMode: initialYearMode,
+		customYear:
+			initialYearMode === "custom"
+				? initialYear
+				: schemaDefaults.customYear,
+		themeMode: initialFixedTheme ? "fixed" : schemaDefaults.themeMode,
+		palette: themeParam?.startsWith("catppuccin")
+			? "catppuccin"
+			: schemaDefaults.palette,
+		fixedTheme: initialFixedTheme ?? schemaDefaults.fixedTheme,
+		timezone: paramOrDefault(
+			initialParams.get("timezone"),
+			schemaDefaults.timezone,
+		),
+		cellSize: paramOrDefault(
+			initialParams.get("cell_size"),
+			defaultCellSize(initialGraphType).toString(),
+		),
+		padding: paramOrDefault(
+			initialParams.get("padding"),
+			schemaDefaults.padding,
+		),
+		rounding: paramOrDefault(
+			initialParams.get("rounding"),
+			schemaDefaults.rounding,
+		),
+		labels: initialParams.get("labels") === "true",
+		ranges: initialRanges,
+		dotSize: paramOrDefault(
+			initialParams.get("dot_size"),
+			schemaDefaults.dotSize,
+		),
+		speed: paramOrDefault(initialParams.get("speed"), schemaDefaults.speed),
+		snakeColor: paramOrDefault(
+			initialParams.get("snake_color"),
+			schemaDefaults.snakeColor,
+		),
 	};
 
-	const urlParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
-	const initialId = urlParams.get('id') || '1';
-	const initialTheme = (urlParams.get('theme') as Theme) || defaults.theme;
-	const initialTimezone = urlParams.get('timezone') || defaults.timezone;
-	const initialGraphType = urlParams.get('type') === 'snake' ? 'snake' : defaults.graphType;
-	const initialSnakeColor = urlParams.get('snake_color') || defaults.snakeColor;
-	const initialSpeed = Number(urlParams.get('speed')) || defaults.speed;
-	const initialDotSize = Number(urlParams.get('dot_size')) || defaults.dotSize;
-	const baseUrl = import.meta.env.PROD ? 'https://hackatime-heatmap-preview.sanooj.uk' : 'http://localhost:8282';
-	const debounceMs = 100;
+	const settingsForm = createForm({
+		schema: HeatmapSettingsSchema,
+		initialInput,
+		validate: "initial",
+		revalidate: "input",
+	});
 
-	let graphType: GraphType = $state(initialGraphType);
-	let configMode: ConfigMode = $state('simple');
-	let mode: Mode = $state('theme-aware');
-	let id: string = $state(initialId);
-	let theme: Theme = $state(initialTheme);
-	let timezone: string = $state(initialTimezone);
-	let cellSize: number = $state(initialGraphType === 'snake' ? defaults.snakeCellSize : defaults.cellSize);
-	let dotSize: number = $state(initialDotSize);
-	let speed: number = $state(initialSpeed);
-	let snakeColor: string = $state(initialSnakeColor);
-	let padding: number = $state(3);
-	let rounding: number = $state(20);
-	let labels: boolean = $state(false);
-	let ranges: Array<number> = $state([70, 30, 10]);
-	let rangesString: string = $derived(ranges.join(','));
-	let yearMode: YearMode = $state('');
-	let customYear: number = $state(new Date().getFullYear());
-	let useAutoTimezone: boolean = $state(false);
-	let imageLoaded: boolean = $state(false);
-	let loadFailed: boolean = $state(false);
-
-	let prefersDark: boolean = $state(false);
-	let pageTheme: PageTheme = $state(
-		(() => {
-			if (typeof document !== 'undefined') {
-				const savedTheme = localStorage.getItem('pageTheme');
-				if (savedTheme === 'light' || savedTheme === 'dark') {
-					return savedTheme;
-				}
-				return document.documentElement.classList.contains('mocha') ? 'dark' : 'light';
-			}
-			return 'light';
-		})()
+	let pageTheme = $derived<PageTheme>(
+		mode.current === "dark" ? "dark" : "light",
 	);
-
-	let darkBackground: boolean = $derived.by(() => {
-		return mode === 'theme-aware'
-			? pageTheme === 'dark'
-			: theme === 'dark' || theme === 'catppuccin_dark';
+	let values = $derived(getInput(settingsForm));
+	let isDefault = $derived(matchesDefaults(values, schemaDefaults));
+	let validSettings = $derived.by(() => {
+		const result = v.safeParse(HeatmapSettingsSchema, values);
+		return result.success ? result.output : null;
 	});
 
-	$effect(() => {
-		if (typeof document !== 'undefined') {
-			document.documentElement.classList.toggle('mocha', pageTheme === 'dark');
+	let previewUrl = $state("");
+	let previewStandaloneUrl = $state("");
+	let previewGraphType = $state<GraphType>(initialGraphType);
+	let previewState = $state<PreviewState>("idle");
+	let previewRevision = $state(0);
+	let pendingPreview = $state<PreviewRequest | null>(null);
+	let lastValidEmbedCode = $state("");
+
+	function resolveTheme(
+		settings: HeatmapSettingsOutput,
+		systemTheme: PageTheme,
+	): FixedTheme {
+		if (settings.themeMode === "fixed") return settings.fixedTheme;
+		if (settings.palette === "catppuccin") {
+			return systemTheme === "dark"
+				? "catppuccin_dark"
+				: "catppuccin_light";
 		}
-	});
-
-	onMount(() => {
-		prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-
-		const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-		const handleChange = (e: MediaQueryListEvent) => {
-			if (!localStorage.getItem('pageTheme')) {
-				pageTheme = e.matches ? 'dark' : 'light';
-			}
-		};
-		mediaQuery.addEventListener('change', handleChange);
-
-		return () => {
-			mediaQuery.removeEventListener('change', handleChange);
-		};
-	});
-
-	function toggleTheme() {
-		pageTheme = pageTheme === 'light' ? 'dark' : 'light';
-		localStorage.setItem('pageTheme', pageTheme);
+		return systemTheme;
 	}
 
-	function autoTimezone() {
-		return Intl.DateTimeFormat().resolvedOptions().timeZone;
-	}
-
-	function handleGraphTypeChange(newType: GraphType) {
-	if (newType === 'snake' && cellSize === defaults.cellSize) {
-		cellSize = defaults.snakeCellSize;
-	} else if (newType === 'heatmap' && cellSize === defaults.snakeCellSize) {
-		cellSize = defaults.cellSize;
-	}
-}
-
-	let endpoint = $derived(graphType === 'snake' ? `${baseUrl}/snake` : baseUrl);
-
-	let url = $derived.by(() => {
-		const params = getUrlParams();
-
-		if (theme !== defaults.theme) {
-			params.set('theme', theme);
-		}
-
-		return `${endpoint}?${params.toString()}`;
-	});
-
-	let previewUrl = $derived.by(() => {
-		if (mode === 'theme-aware' && (theme === '' || theme === 'catppuccin')) {
-			const params = getUrlParams();
-
-			const dynamicTheme = theme === 'catppuccin' ? `catppuccin_${pageTheme}` : pageTheme;
-			params.set('theme', dynamicTheme);
-
-			return `${endpoint}?${params.toString()}`;
-		}
-		return url;
-	});
-
-	function getUrlParams(): URLSearchParams {
-		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- Used in derived, not as reactive state
+	function buildSettingParams(
+		settings: HeatmapSettingsOutput,
+	): URLSearchParams {
 		const params = new URLSearchParams();
+		const timezone = settings.useAutoTimezone
+			? localTimezone
+			: settings.timezone;
 
-		params.set('id', id);
+		if (timezone !== defaultOutput.timezone)
+			params.set("timezone", timezone);
+		if (settings.yearMode === "current") params.set("year", "current");
+		else if (settings.yearMode === "custom")
+			params.set("year", settings.customYear.toString());
 
-		if (useAutoTimezone) {
-			params.set('timezone', autoTimezone());
-		} else if (timezone !== '' && timezone !== defaults.timezone) {
-			params.set('timezone', timezone);
-		}
-
-		if (graphType === 'snake') {
-			if (cellSize !== defaults.snakeCellSize) {
-				params.set('cell_size', cellSize.toString());
+		if (settings.graphType === "snake") {
+			if (settings.cellSize !== defaultCellSize("snake")) {
+				params.set("cell_size", settings.cellSize.toString());
 			}
-			if (dotSize !== defaults.dotSize) {
-				params.set('dot_size', dotSize.toString());
+			if (settings.dotSize !== defaultOutput.dotSize) {
+				params.set("dot_size", settings.dotSize.toString());
 			}
-			if (speed !== defaults.speed) {
-				params.set('speed', speed.toString());
+			if (settings.speed !== defaultOutput.speed) {
+				params.set("speed", settings.speed.toString());
 			}
-			if (snakeColor !== defaults.snakeColor) {
-				params.set('snake_color', snakeColor);
+			if (settings.snakeColor !== defaultOutput.snakeColor) {
+				params.set("snake_color", settings.snakeColor);
 			}
 		} else {
-			if (cellSize !== defaults.cellSize) {
-				params.set('cell_size', cellSize.toString());
+			if (settings.cellSize !== defaultOutput.cellSize) {
+				params.set("cell_size", settings.cellSize.toString());
 			}
-			if (padding !== defaults.padding) {
-				params.set('padding', padding.toString());
+			if (settings.padding !== defaultOutput.padding) {
+				params.set("padding", settings.padding.toString());
 			}
-			if (rounding !== defaults.rounding) {
-				params.set('rounding', rounding.toString());
+			if (settings.rounding !== defaultOutput.rounding) {
+				params.set("rounding", settings.rounding.toString());
 			}
-			if (labels !== defaults.labels) {
-				params.set('labels', labels.toString());
-			}
+			if (settings.labels) params.set("labels", "true");
 		}
 
-		if (rangesString !== defaults.ranges.join(',')) {
-			params.set('ranges', rangesString);
-		}
-
-		if (yearMode === 'current') {
-			params.set('year', 'current');
-		} else if (yearMode === 'custom') {
-			params.set('year', customYear.toString());
-		}
-
+		const rangesParam = formatRanges(settings.ranges);
+		if (rangesParam !== formatRanges(defaultOutput.ranges))
+			params.set("ranges", rangesParam);
 		return params;
 	}
 
-	$effect(() => {
-		if (mode === 'simple' && (theme === '' || theme === 'catppuccin')) {
-			theme = prefersDark ? 'dark' : 'light';
-		} else if (
-			mode === 'theme-aware' &&
-			(theme === 'light' ||
-				theme === 'dark' ||
-				theme === 'catppuccin_light' ||
-				theme === 'catppuccin_dark')
-		) {
-			theme = '';
-		}
-	});
+	function buildApiUrl(
+		settings: HeatmapSettingsOutput,
+		themeOverride: FixedTheme,
+		standalone = false,
+	): string {
+		const params = buildSettingParams(settings);
+		params.set("id", settings.id);
+		params.set("theme", themeOverride);
+		if (standalone) params.set("standalone", "true");
 
-	$effect(() => {
-		$effect.tracking();
-		imageLoaded = false;
-		loadFailed = false;
-		if (debouncedUrl) {
-			// Reset image states when debounced URL changes
-		}
-	});
-
-	function imageLoad() {
-		imageLoaded = true;
+		const endpoint =
+			settings.graphType === "snake" ? `${apiOrigin}/snake` : apiOrigin;
+		return `${endpoint}?${params.toString()}`;
 	}
 
-	function imageError(e: Event) {
-		loadFailed = true;
-		console.error('Failed to load image:', e);
+	function buildShareSearch(settings: HeatmapSettingsOutput): string {
+		const params = new URLSearchParams();
+		if (settings.graphType !== defaultOutput.graphType)
+			params.set("type", settings.graphType);
+		if (settings.id !== defaultOutput.id) params.set("id", settings.id);
+		if (settings.themeMode === "fixed")
+			params.set("theme", settings.fixedTheme);
+		else if (settings.palette !== defaultOutput.palette)
+			params.set("theme", settings.palette);
+
+		for (const [key, value] of buildSettingParams(settings)) {
+			params.set(key, value);
+		}
+		const query = params.toString();
+		return query ? `?${query}` : "";
 	}
 
-	let debouncedUrl = $state('');
-	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+	function buildEmbedCode(settings: HeatmapSettingsOutput): string {
+		const alt =
+			settings.graphType === "snake"
+				? "Hackatime snake animation"
+				: "Hackatime activity heatmap";
+		const image = (src: string) => `<img alt="${alt}" src="${src}">`;
+
+		if (settings.themeMode === "adaptive") {
+			const lightUrl = buildApiUrl(
+				settings,
+				resolveTheme(settings, "light"),
+			);
+			const darkUrl = buildApiUrl(
+				settings,
+				resolveTheme(settings, "dark"),
+			);
+			const picture = `<picture>\n  <source media="(prefers-color-scheme: dark)" srcset="${darkUrl}">\n  ${image(lightUrl)}\n</picture>`;
+
+			if (settings.graphType === "snake") return picture;
+			return `<a href="${buildApiUrl(settings, resolveTheme(settings, "light"), true)}" title="View daily activity details">\n  ${picture}\n</a>`;
+		}
+
+		const imageUrl = buildApiUrl(settings, settings.fixedTheme);
+		if (settings.graphType === "snake") return image(imageUrl);
+		return `<a href="${buildApiUrl(settings, settings.fixedTheme, true)}" title="View daily activity details">\n  ${image(imageUrl)}\n</a>`;
+	}
+
+	let currentPreviewUrl = $derived(
+		validSettings
+			? buildApiUrl(validSettings, resolveTheme(validSettings, pageTheme))
+			: "",
+	);
+	let standaloneUrl = $derived(
+		validSettings
+			? buildApiUrl(
+					validSettings,
+					resolveTheme(validSettings, pageTheme),
+					true,
+				)
+			: "",
+	);
+	let shareSearch = $derived(
+		validSettings ? buildShareSearch(validSettings) : "",
+	);
+	let currentEmbedCode = $derived(
+		validSettings ? buildEmbedCode(validSettings) : "",
+	);
+	let embedCode = $derived(currentEmbedCode || lastValidEmbedCode);
 
 	$effect(() => {
-		const currentUrl = previewUrl;
-
-		if (debounceTimer) {
-			clearTimeout(debounceTimer);
-		}
-
-		debounceTimer = setTimeout(() => {
-			debouncedUrl = currentUrl;
-		}, debounceMs);
-
-		return () => {
-			if (debounceTimer) {
-				clearTimeout(debounceTimer);
-			}
-		};
+		if (currentEmbedCode) lastValidEmbedCode = currentEmbedCode;
 	});
 
-	let generatedHtml = $derived.by(() => {
-		if (graphType === 'snake') {
-			if (mode === 'theme-aware' && (theme === '' || theme === 'catppuccin')) {
-				const darkTheme = theme === 'catppuccin' ? 'catppuccin_dark' : 'dark';
-				const lightTheme = theme === 'catppuccin' ? 'catppuccin_light' : 'light';
-				const baseParams = getUrlParams();
-
-				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- Used in derived, not as reactive state
-				const darkParams = new URLSearchParams(baseParams);
-				darkParams.set('theme', darkTheme);
-				const darkUrl = `${endpoint}?${darkParams.toString()}`;
-
-				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- Used in derived, not as reactive state
-				const lightParams = new URLSearchParams(baseParams);
-				lightParams.set('theme', lightTheme);
-				const lightUrl = `${endpoint}?${lightParams.toString()}`;
-
-				return `<picture>
-    <source media="(prefers-color-scheme: dark)" srcset="${darkUrl}">
-    <img alt="Hackatime snake animation" src="${lightUrl}">
-</picture>`;
-			} else {
-				return `<img alt="Hackatime snake animation" src="${url}">`;
-			}
+	$effect(() => {
+		if (!validSettings) {
+			pendingPreview = null;
+			previewState = "idle";
+			return;
 		}
 
-		if (mode === 'theme-aware' && (theme === '' || theme === 'catppuccin')) {
-			const darkTheme = theme === 'catppuccin' ? 'catppuccin_dark' : 'dark';
-			const lightTheme = theme === 'catppuccin' ? 'catppuccin_light' : 'light';
-			const baseParams = getUrlParams();
+		const url = currentPreviewUrl;
+		const standalone = standaloneUrl;
+		const type = validSettings.graphType;
+		const nextSearch = shareSearch;
+		const timeout = window.setTimeout(() => {
+			requestPreview(url, standalone, type);
 
-			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- Used in derived, not as reactive state
-			const darkParams = new URLSearchParams(baseParams);
-			darkParams.set('theme', darkTheme);
-			const darkUrl = `${baseUrl}?${darkParams.toString()}`;
+			const currentUrl = page.shallow?.url ?? page.url;
+			if (currentUrl.search !== nextSearch) {
+				const nextUrl = new URL(currentUrl.href);
+				nextUrl.search = nextSearch;
+				void goto(nextUrl, { shallow: true, replace: true });
+			}
+		}, 300);
 
-			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- Used in derived, not as reactive state
-			const lightParams = new URLSearchParams(baseParams);
-			lightParams.set('theme', lightTheme);
-			const lightUrl = `${baseUrl}?${lightParams.toString()}`;
+		return () => window.clearTimeout(timeout);
+	});
 
-			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- Used in derived, not as reactive state
-			const standaloneParams = new URLSearchParams(baseParams);
-			standaloneParams.set('standalone', 'true');
-			const standaloneUrl = `${baseUrl}?${standaloneParams.toString()}`;
+	function ensureValidField(path: ResettableField, fallback: string) {
+		if (!isValid(settingsForm, { path: [path] })) {
+			setInput(settingsForm, { path: [path], input: fallback });
+		}
+	}
 
-			return `<a href="${standaloneUrl}" title="Click to view detailed data for each day!">
-    <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="${darkUrl}">
-        <img alt="Hackatime activity heatmap" src="${lightUrl}">
-    </picture>
-</a>`;
+	function setGraphType(nextType: GraphType) {
+		if (nextType === values.graphType) return;
+
+		if (nextType === "snake") {
+			ensureValidField("padding", schemaDefaults.padding);
+			ensureValidField("rounding", schemaDefaults.rounding);
 		} else {
-			return `<a href="${url}&standalone=true" title="Click to view detailed data for each day!">
-    <img alt="Hackatime activity heatmap" src="${url}">
-</a>`;
+			ensureValidField("dotSize", schemaDefaults.dotSize);
+			ensureValidField("speed", schemaDefaults.speed);
+			ensureValidField("snakeColor", schemaDefaults.snakeColor);
 		}
-	});
+
+		setInput(settingsForm, { path: ["graphType"], input: nextType });
+		setInput(settingsForm, {
+			path: ["cellSize"],
+			input: defaultCellSize(nextType).toString(),
+		});
+	}
+
+	function resetSettings() {
+		reset(settingsForm, { initialInput: schemaDefaults });
+	}
+
+	const handleSubmit: SubmitHandler<typeof HeatmapSettingsSchema> = (
+		output,
+	) => {
+		const theme = resolveTheme(output, pageTheme);
+		requestPreview(
+			buildApiUrl(output, theme),
+			buildApiUrl(output, theme, true),
+			output.graphType,
+			true,
+		);
+	};
+
+	function requestPreview(
+		url: string,
+		standalone: string,
+		type: GraphType,
+		force = false,
+	) {
+		if (url === previewUrl && !force) {
+			pendingPreview = null;
+			previewState = "ready";
+			return;
+		}
+
+		if (pendingPreview?.url === url && !force) return;
+		previewRevision += 1;
+		pendingPreview = {
+			url,
+			standaloneUrl: standalone,
+			graphType: type,
+			revision: previewRevision,
+		};
+		previewState = "loading";
+	}
+
+	function imageLoaded(url: string) {
+		if (pendingPreview?.url !== url) return;
+		previewUrl = url;
+		previewStandaloneUrl = pendingPreview.standaloneUrl;
+		previewGraphType = pendingPreview.graphType;
+		pendingPreview = null;
+		previewState = "ready";
+	}
+
+	function imageFailed(url: string) {
+		if (pendingPreview?.url !== url) return;
+		pendingPreview = null;
+		previewState = "error";
+	}
 </script>
 
-<div class="min-h-screen bg-base transition-colors duration-500 ease-in-out">
-<div class="h-8 w-full bg-blue-50 dark:bg-slate-900 text-red-400 dark:text-red-300 border-b border-red-200 dark:border-red-900/60 px-3 flex items-center justify-center gap-2 text-xs">
-  <span class="truncate">
-    This is only for preview
-    <a
-      href="https://github.com/ImShyMike/hackatime-heatmap/pull/1"
-      target="_blank"
-      rel="noopener noreferrer"
-      class="underline font-medium hover:text-red-500 dark:hover:text-red-200"
-    >
-      https://github.com/ImShyMike/hackatime-heatmap/pull/1
-    </a>
-    — it will be taken down after it.
-  </span>
-</div><div class="mx-auto max-w-4xl space-y-6 p-6">
-		<div class="mb-3 flex items-center justify-between">
-			<h1 class="text-3xl font-bold text-text transition-colors duration-500 ease-in-out">
-				Hackatime Heatmap
-			</h1>
-			<button
-				class="group relative shrink-0 cursor-pointer overflow-hidden rounded-full border border-overlay0 bg-surface0 p-2 transition-all duration-400 ease-in-out hover:bg-surface1"
-				onclick={toggleTheme}
-				aria-label="Toggle Theme"
+{#snippet inputControl(
+	id: string,
+	label: string,
+	props: FieldElementProps,
+	value: string | undefined,
+	errors: [string, ...string[]] | null,
+	options?: InputOptions,
+)}
+	<Field.Field
+		class={options?.class}
+		data-invalid={errors ? true : undefined}
+	>
+		<Field.Label for={id}>{label}</Field.Label>
+		<Input
+			{...props}
+			{id}
+			type={options?.type}
+			min={options?.min}
+			max={options?.max}
+			step={options?.step}
+			placeholder={options?.placeholder}
+			readonly={options?.readonly}
+			autocomplete={options?.autocomplete}
+			spellcheck={options?.spellcheck}
+			{value}
+			aria-invalid={!!errors}
+			aria-errormessage={errors ? `${id}-error` : undefined}
+		/>
+		{#if errors}
+			<Field.Error id={`${id}-error`}>{errors[0]}</Field.Error>
+		{/if}
+	</Field.Field>
+{/snippet}
+
+{#snippet selectControl(
+	id: string,
+	label: string,
+	options: SelectOption[],
+	placeholder: string,
+	props: FieldElementProps,
+	value: string | undefined,
+	onValueChange: (value: string) => void,
+)}
+	{const { name, oninput, onchange, ...triggerProps } = $derived(props)}
+	<Field.Field>
+		<Field.Label for={id}>{label}</Field.Label>
+		<Select.Root
+			type="single"
+			{name}
+			items={options}
+			{value}
+			onValueChange={(next) => {
+				if (next) onValueChange(next);
+			}}
+		>
+			<Select.Trigger {...triggerProps} {id} class="w-full">
+				<Select.Value {placeholder} />
+			</Select.Trigger>
+			<Select.Content>
+				<Select.Group>
+					{#each options as option (option.value)}
+						<Select.Item value={option.value} label={option.label}>
+							{option.label}
+						</Select.Item>
+					{/each}
+				</Select.Group>
+			</Select.Content>
+		</Select.Root>
+	</Field.Field>
+{/snippet}
+
+{#snippet checkboxControl(
+	id: string,
+	label: string,
+	props: FieldElementProps,
+	checked: boolean | undefined,
+	onCheckedChange: (checked: boolean) => void,
+	className?: string,
+)}
+	{const { oninput, onchange, ...checkboxProps } = $derived(props)}
+	<Field.Field orientation="horizontal" class={className}>
+		<Checkbox
+			{...checkboxProps}
+			{id}
+			checked={checked ?? false}
+			{onCheckedChange}
+		/>
+		<Field.Label for={id} class="font-normal">{label}</Field.Label>
+	</Field.Field>
+{/snippet}
+
+{#snippet previewImage(alt: string)}
+	<img src={previewUrl} {alt} class="max-h-120 max-w-full object-contain" />
+{/snippet}
+
+<svelte:head>
+	<title>Hackatime Heatmap</title>
+	<meta
+		name="description"
+		content="Create a Hackatime activity heatmap or snake animation."
+	/>
+</svelte:head>
+
+<div class="min-h-screen bg-background text-foreground">
+	<header
+		class="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-4 sm:px-6"
+	>
+		<a
+			href="/"
+			class="text-sm font-semibold"
+			aria-label="Hackatime Heatmap home"
+		>
+			Hackatime Heatmap
+		</a>
+		<nav
+			class="flex items-center gap-2 sm:gap-4"
+			aria-label="Main navigation"
+		>
+			<a
+				href={`${apiOrigin}/docs`}
+				class="text-sm text-muted-foreground hover:text-foreground"
 			>
-				<div
-					class="relative z-10 text-subtext1 transition-colors duration-400 ease-in-out group-hover:text-text"
-				>
-					{#if pageTheme === 'light'}
-						<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24"
-							><!-- Icon from Material Symbols by Google - https://github.com/google/material-design-icons/blob/master/LICENSE --><path
-								fill="currentColor"
-								d="M12 21q-3.775 0-6.387-2.613T3 12q0-3.45 2.25-5.988T11 3.05q.325-.05.575.088t.4.362t.163.525t-.188.575q-.425.65-.638 1.375T11.1 7.5q0 2.25 1.575 3.825T16.5 12.9q.775 0 1.538-.225t1.362-.625q.275-.175.563-.162t.512.137q.25.125.388.375t.087.6q-.35 3.45-2.937 5.725T12 21"
-							/></svg
-						>
-					{:else}
-						<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24"
-							><!-- Icon from Material Symbols by Google - https://github.com/google/material-design-icons/blob/master/LICENSE --><path
-								fill="currentColor"
-								d="M12 17q-2.075 0-3.537-1.463T7 12t1.463-3.537T12 7t3.538 1.463T17 12t-1.463 3.538T12 17M2 13q-.425 0-.712-.288T1 12t.288-.712T2 11h2q.425 0 .713.288T5 12t-.288.713T4 13zm18 0q-.425 0-.712-.288T19 12t.288-.712T20 11h2q.425 0 .713.288T23 12t-.288.713T22 13zm-8-8q-.425 0-.712-.288T11 4V2q0-.425.288-.712T12 1t.713.288T13 2v2q0 .425-.288.713T12 5m0 18q-.425 0-.712-.288T11 22v-2q0-.425.288-.712T12 19t.713.288T13 20v2q0 .425-.288.713T12 23M5.65 7.05L4.575 6q-.3-.275-.288-.7t.288-.725q.3-.3.725-.3t.7.3L7.05 5.65q.275.3.275.7t-.275.7t-.687.288t-.713-.288M18 19.425l-1.05-1.075q-.275-.3-.275-.712t.275-.688q.275-.3.688-.287t.712.287L19.425 18q.3.275.288.7t-.288.725q-.3.3-.725.3t-.7-.3M16.95 7.05q-.3-.275-.288-.687t.288-.713L18 4.575q.275-.3.7-.288t.725.288q.3.3.3.725t-.3.7L18.35 7.05q-.3.275-.7.275t-.7-.275M4.575 19.425q-.3-.3-.3-.725t.3-.7l1.075-1.05q.3-.275.712-.275t.688.275q.3.275.288.688t-.288.712L6 19.425q-.275.3-.7.288t-.725-.288"
-							/></svg
-						>
-					{/if}
-				</div>
-			</button>
-		</div>
-
-		<div class="">
-			<p class="inline text-subtext1 transition-colors duration-500 ease-in-out sm:block">
-				Generate a GitHub-style contribution heatmap or snake game animation for your Hackatime activity!
-			</p>
-			<p class="inline text-subtext1 transition-colors duration-500 ease-in-out sm:block">
-				Don't forget to also check out the <a
-					class="text-blue hover:underline"
-					target="_blank"
-					href="https://github.com/ImShyMike/hackatime-heatmap">GitHub repository</a
-				>
-				:3 (and maybe even give it a
-				<a href="https://github.com/ImShyMike/hackatime-heatmap/stargazers" target="_blank"
-					><span class="group relative inline-flex cursor-pointer items-center text-yellow">
-						<span class="transition-opacity duration-300 group-hover:opacity-0">star</span>
-						<svg
-							xmlns="http://www.w3.org/2000/svg"
-							width="29"
-							height="29"
-							viewBox="0 0 24 24"
-							class="absolute opacity-0 transition-opacity duration-300 group-hover:opacity-100"
-							><!-- Icon from Material Symbols by Google - https://github.com/google/material-design-icons/blob/master/LICENSE --><path
-								fill="currentColor"
-								d="m7.625 6.4l2.8-3.625q.3-.4.713-.587T12 2t.863.188t.712.587l2.8 3.625l4.25 1.425q.65.2 1.025.738t.375 1.187q0 .3-.088.6t-.287.575l-2.75 3.9l.1 4.1q.025.875-.575 1.475t-1.4.6q-.05 0-.55-.075L12 19.675l-4.475 1.25q-.125.05-.275.063T6.975 21q-.8 0-1.4-.6T5 18.925l.1-4.125l-2.725-3.875q-.2-.275-.288-.575T2 9.75q0-.625.363-1.162t1.012-.763zM8.85 8.125L4 9.725L7.1 14.2L7 18.975l5-1.375l5 1.4l-.1-4.8L20 9.775l-4.85-1.65L12 4zM12 11.5"
-							/></svg
-						>
-					</span>
-				</a>)
-			</p>
-		</div>
-
-		<div class="space-y-4">
-			<!-- Graph Type Toggle -->
-			<div class="space-y-2">
-				<label
-					for="graph-type"
-					class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-				>
-					Output Style:
-				</label>
-				<div
-					id="graph-type"
-					class="relative grid grid-cols-2 rounded-lg border border-overlay0 bg-surface0/40 p-1 transition-colors duration-500 ease-in-out dark:bg-surface0/60"
-				>
-					<div
-						class="absolute inset-1 h-[calc(100%-0.5rem)] w-[calc(50%-0.25rem)] rounded-md bg-surface1 shadow-sm transition-all duration-300 ease-in-out {graphType ===
-						'snake'
-							? 'translate-x-full'
-							: 'translate-x-0'}"
-					></div>
-
-					<input
-						type="radio"
-						id="heatmap"
-						bind:group={graphType}
-						value="heatmap"
-						onchange={() => handleGraphTypeChange('heatmap')}
-						class="peer/heatmap sr-only"
-					/>
-					<label
-						for="heatmap"
-						class="relative z-10 cursor-pointer px-4 py-2 text-center text-sm font-medium text-subtext0 transition-colors duration-300 ease-in-out peer-checked/heatmap:text-text"
-					>
-						Heatmap
-					</label>
-
-					<input
-						type="radio"
-						id="snake"
-						bind:group={graphType}
-						value="snake"
-						onchange={() => handleGraphTypeChange('snake')}
-						class="peer/snake sr-only"
-					/>
-					<label
-						for="snake"
-						class="relative z-10 cursor-pointer px-4 py-2 text-center text-sm font-medium text-subtext0 transition-colors duration-300 ease-in-out peer-checked/snake:text-text"
-					>
-						Snake Animation
-					</label>
-				</div>
-			</div>
-
-			<!-- Configuration Mode Toggle -->
-			<div class="space-y-2">
-				<label
-					for="config-mode"
-					class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-				>
-					Configuration Mode:
-				</label>
-				<div
-					id="config-mode"
-					class="relative grid grid-cols-2 rounded-lg border border-overlay0 bg-surface0/40 p-1 transition-colors duration-500 ease-in-out dark:bg-surface0/60"
-				>
-					<div
-						class="absolute inset-1 h-[calc(100%-0.5rem)] w-[calc(50%-0.25rem)] rounded-md bg-surface1 shadow-sm transition-all duration-300 ease-in-out {configMode ===
-						'advanced'
-							? 'translate-x-full'
-							: 'translate-x-0'}"
-					></div>
-
-					<input
-						type="radio"
-						id="simple"
-						bind:group={configMode}
-						value="simple"
-						class="peer/simple sr-only"
-					/>
-					<label
-						for="simple"
-						class="relative z-10 cursor-pointer px-4 py-2 text-center text-sm font-medium text-subtext0 transition-colors duration-300 ease-in-out peer-checked/simple:text-text"
-					>
-						Simple
-					</label>
-
-					<input
-						type="radio"
-						id="advanced"
-						bind:group={configMode}
-						value="advanced"
-						class="peer/advanced sr-only"
-					/>
-					<label
-						for="advanced"
-						class="relative z-10 cursor-pointer px-4 py-2 text-center text-sm font-medium text-subtext0 transition-colors duration-300 ease-in-out peer-checked/advanced:text-text"
-					>
-						Advanced
-					</label>
-				</div>
-			</div>
-
-			<!-- User ID -->
-			<div class="space-y-2">
-				<label
-					for="user-id"
-					class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-				>
-					User:
-				</label>
-				<input
-					id="user-id"
-					type="text"
-					bind:value={id}
-					placeholder="Slack/Hackatime ID"
-					class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text placeholder-subtext0 shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-				/>
-			</div>
-
-			<!-- Mode and Theme -->
-			<div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-				<div class="space-y-2">
-					<label
-						for="mode-select"
-						class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-					>
-						Mode:
-					</label>
-					<select
-						id="mode-select"
-						bind:value={mode}
-						class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-					>
-						<option value="simple">Simple</option>
-						<option value="theme-aware">Theme Aware</option>
-					</select>
-				</div>
-
-				<div class="space-y-2">
-					<label
-						for="theme-select"
-						class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-					>
-						Theme:
-					</label>
-					<select
-						id="theme-select"
-						bind:value={theme}
-						class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-					>
-						{#if mode === 'theme-aware'}
-							<option value="">Auto</option>
-							<option value="catppuccin">Auto Catppuccin</option>
-						{:else}
-							<option value="light">Light</option>
-							<option value="dark">Dark</option>
-							<option value="catppuccin_light">Catppuccin Light</option>
-							<option value="catppuccin_dark">Catppuccin Dark</option>
-						{/if}
-					</select>
-				</div>
-			</div>
-
-			<!-- Snake specific controls in simple mode -->
-			{#if graphType === 'snake'}
-				<div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-					<div class="space-y-2">
-						<label
-							for="snake-color"
-							class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-						>
-							Snake Color:
-						</label>
-						<div class="flex items-center gap-2">
-							<input
-								id="snake-color-picker"
-								type="color"
-								bind:value={snakeColor}
-								class="h-9 w-12 cursor-pointer rounded border border-overlay0 bg-base p-1"
-							/>
-							<input
-								id="snake-color"
-								type="text"
-								bind:value={snakeColor}
-								placeholder="#7c3aed"
-								class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-							/>
-						</div>
-					</div>
-
-					<div class="space-y-2">
-						<label
-							for="snake-speed"
-							class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-						>
-							Animation Speed:
-						</label>
-						<select
-							id="snake-speed"
-							bind:value={speed}
-							class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-						>
-							<option value={80}>Fast (80ms)</option>
-							<option value={120}>Normal (120ms)</option>
-							<option value={180}>Slow (180ms)</option>
-							<option value={250}>Very Slow (250ms)</option>
-						</select>
-					</div>
-				</div>
-			{/if}
-
-			<!-- Labels / Date Range -->
-			<div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-				{#if graphType === 'heatmap'}
-					<div class="space-y-2">
-						<label
-							for="show-labels"
-							class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-						>
-							Show Labels:
-						</label>
-						<select
-							id="show-labels"
-							bind:value={labels}
-							class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-						>
-							<option value={false}>No</option>
-							<option value={true}>Yes</option>
-						</select>
-					</div>
-				{/if}
-
-				<div class="space-y-2 {graphType === 'snake' ? 'md:col-span-2' : ''}">
-					<label
-						for="year-mode"
-						class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-					>
-						Date Range:
-					</label>
-					<select
-						id="year-mode"
-						bind:value={yearMode}
-						class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-					>
-						<option value="">Last 365 days</option>
-						<option value="current">Current year</option>
-						<option value="custom">Specific year</option>
-					</select>
-					{#if yearMode === 'custom'}
-						<input
-							id="custom-year"
-							type="number"
-							bind:value={customYear}
-							min="2010"
-							max="2100"
-							class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-						/>
-					{/if}
-				</div>
-			</div>
-
-			<!-- Advanced Options -->
-			{#if configMode === 'advanced'}
-				<!-- Timezone -->
-				<div class="space-y-2">
-					<label
-						for="timezone"
-						class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-					>
-						Timezone:
-					</label>
-					<input
-						id="timezone"
-						type="text"
-						bind:value={timezone}
-						placeholder="UTC"
-						readonly={useAutoTimezone}
-						class="{useAutoTimezone
-							? 'cursor-not-allowed bg-surface0/60 text-text/80 dark:bg-surface0/60'
-							: 'bg-base text-text dark:bg-base'} w-full rounded-md border border-overlay0 px-3 py-2 placeholder-subtext0 shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none dark:placeholder-subtext0"
-					/>
-					<div class="flex items-center gap-2">
-						<input
-							type="checkbox"
-							id="auto-timezone"
-							bind:checked={useAutoTimezone}
-							class="h-5 w-5 rounded border border-overlay0 bg-base text-blue accent-blue duration-300 ease-in-out [&:checked]:bg-blue/60"
-						/>
-						<label
-							for="auto-timezone"
-							class="text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-						>
-							Use automatic timezone detection
-						</label>
-					</div>
-				</div>
-
-				<div class="grid grid-cols-1 gap-4 md:grid-cols-3">
-					<!-- Cell size -->
-					<div class="space-y-2">
-						<label
-							for="cell-size"
-							class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-						>
-							Cell Size:
-						</label>
-						<input
-							id="cell-size"
-							type="number"
-							bind:value={cellSize}
-							min="5"
-							max="50"
-							class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-						/>
-					</div>
-
-					{#if graphType === 'snake'}
-						<!-- Dot size for snake -->
-						<div class="space-y-2">
-							<label
-								for="dot-size"
-								class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-							>
-								Dot Size:
-							</label>
-							<input
-								id="dot-size"
-								type="number"
-								bind:value={dotSize}
-								min="4"
-								max="40"
-								class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-							/>
-						</div>
-
-						<!-- Speed ms -->
-						<div class="space-y-2">
-							<label
-								for="step-speed"
-								class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-							>
-								Step Duration (ms):
-							</label>
-							<input
-								id="step-speed"
-								type="number"
-								bind:value={speed}
-								min="20"
-								max="1000"
-								step="10"
-								class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-							/>
-						</div>
-					{:else}
-						<!-- Padding for heatmap -->
-						<div class="space-y-2">
-							<label
-								for="padding"
-								class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-							>
-								Padding:
-							</label>
-							<input
-								id="padding"
-								type="number"
-								bind:value={padding}
-								min="0"
-								max="10"
-								class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-							/>
-						</div>
-
-						<!-- Rounding for heatmap -->
-						<div class="space-y-2">
-							<label
-								for="rounding"
-								class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-							>
-								Rounding:
-							</label>
-							<input
-								id="rounding"
-								type="number"
-								bind:value={rounding}
-								step="10"
-								min="0"
-								max="100"
-								class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-							/>
-						</div>
-					{/if}
-				</div>
-
-				<!-- Ranges -->
-				<div class="space-y-2">
-					<label
-						for="ranges"
-						class="block text-sm font-medium text-subtext1 transition-colors duration-500 ease-in-out"
-					>
-						Ranges (3 values, comma-separated, descending):
-					</label>
-					<input
-						id="ranges"
-						type="text"
-						bind:value={rangesString}
-						oninput={() =>
-							(ranges = rangesString
-								.split(',')
-								.map((n) => parseInt(n.trim()))
-								.filter((n) => !isNaN(n)))}
-						class="w-full rounded-md border border-overlay0 bg-base px-3 py-2 text-text placeholder-subtext0 shadow-sm transition-all duration-300 ease-in-out focus:border-transparent focus:ring-2 focus:ring-blue focus:outline-none"
-						placeholder="e.g., 70,30,10"
-					/>
-					<div class="range-slider-container">
-						<RangeSlider
-							bind:values={ranges}
-							min={0}
-							max={100}
-							step={1}
-							pips
-							float
-							suffix="%"
-							hoverable
-							precision={0}
-							reversed={true}
-							pushy={true}
-							--range-slider="var(--color-surface1)"
-							--range-handle-inactive="var(--color-surface2)"
-							--range-handle="var(--color-blue)"
-							--range-handle-focus="var(--color-sapphire)"
-							--range-pip="var(--color-overlay0)"
-							--range-pip-text="var(--color-subtext1)"
-							--range-pip-active="var(--color-text)"
-							--range-pip-hover="var(--color-blue)"
-							--range-float="var(--color-surface0)"
-							--range-float-text="var(--color-text)"
-						/>
-					</div>
-				</div>
-			{/if}
-		</div>
-
-		<!-- Generated -->
-		<div class="space-y-2">
-			<h2 class="text-lg font-semibold text-text transition-colors duration-500 ease-in-out">
-				Generated:
-			</h2>
-			<SyntaxHighlight code={generatedHtml} language="html" readonly={true} class="w-full" />
-		</div>
-
-		<!-- Heatmap / Snake Preview -->
-		<div class="space-y-2">
-			<h2 class="text-lg font-semibold text-text transition-colors duration-500 ease-in-out">
-				Preview:
-			</h2>
-			<div
-				class="relative flex items-center justify-center rounded-lg p-1 transition-all duration-500 ease-in-out sm:p-2 md:p-4"
-				style:background-color={darkBackground
-					? 'var(--color-github-dark)'
-					: 'var(--color-github-light)'}
-				style:border={darkBackground
-					? '1px solid var(--color-github-border-dark)'
-					: '1px solid var(--color-github-border-light)'}
+				API docs
+			</a>
+			<a
+				href="https://github.com/ImShyMike/hackatime-heatmap"
+				target="_blank"
+				rel="noopener noreferrer"
+				class="hidden text-sm text-muted-foreground hover:text-foreground sm:inline"
 			>
-				{#if !imageLoaded && !loadFailed}
-					<div class="absolute inset-0 z-10 flex items-center justify-center">
-						<div class="flex items-center gap-3">
-							<div
-								class="h-6 w-6 animate-spin rounded-full border-2 border-text border-t-transparent"
-							></div>
-							<p class="text-text">Loading {graphType === 'snake' ? 'snake animation' : 'heatmap'}...</p>
-						</div>
-					</div>
-				{:else if loadFailed}
-					<div class="absolute inset-0 z-10 flex items-center justify-center">
-						<p class="text-red">Failed to load {graphType === 'snake' ? 'snake animation' : 'heatmap'}. Please check your configuration.</p>
-					</div>
-				{/if}
-				{#if graphType === 'heatmap'}
-					<a
-						href={`${previewUrl}&standalone=true`}
-						title="Click to view detailed data for each day!"
-						target="_blank"
-						rel="noopener noreferrer"
-					>
-						<img
-							src={debouncedUrl}
-							alt="Error loading heatmap preview..."
-							onerror={imageError}
-							onload={imageLoad}
-							class="h-auto max-w-full text-red transition-opacity duration-300 ease-in-out {imageLoaded
-								? 'opacity-100'
-								: 'opacity-0'}"
-						/>
-					</a>
+				GitHub
+			</a>
+			<Button
+				variant="outline"
+				size="icon"
+				onclick={toggleMode}
+				aria-label="Toggle theme"
+			>
+				{#if pageTheme === "dark"}
+					<IconSun data-icon="inline-start" />
 				{:else}
-					<img
-						src={debouncedUrl}
-						alt="Error loading snake animation preview..."
-						onerror={imageError}
-						onload={imageLoad}
-						class="h-auto max-w-full text-red transition-opacity duration-300 ease-in-out {imageLoaded
-							? 'opacity-100'
-							: 'opacity-0'}"
-					/>
+					<IconMoon data-icon="inline-start" />
 				{/if}
-			</div>
+			</Button>
+		</nav>
+	</header>
+	<Separator />
+
+	<main
+		class="mx-auto grid max-w-6xl gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12"
+	>
+		<h1 class="sr-only">Hackatime Heatmap</h1>
+		<Card class="lg:col-span-5">
+			<CardHeader>
+				<CardTitle>Settings</CardTitle>
+			</CardHeader>
+			<CardContent>
+				<Form of={settingsForm} onsubmit={handleSubmit}>
+					<Field.Group class="gap-5">
+						<FormField of={settingsForm} path={["graphType"]}>
+							{#snippet children(field)}
+								<Field.Set>
+									<Field.Legend variant="label">
+										Format
+									</Field.Legend>
+									<ToggleGroup.Root
+										type="single"
+										variant="outline"
+										value={field.input}
+										onValueChange={(value) => {
+											if (
+												value === "heatmap" ||
+												value === "snake"
+											)
+												setGraphType(value);
+										}}
+										class="w-full"
+										aria-label="Format"
+									>
+										<ToggleGroup.Item
+											value="heatmap"
+											class="flex-1"
+										>
+											Heatmap
+										</ToggleGroup.Item>
+										<ToggleGroup.Item
+											value="snake"
+											class="flex-1"
+										>
+											Snake
+										</ToggleGroup.Item>
+									</ToggleGroup.Root>
+								</Field.Set>
+							{/snippet}
+						</FormField>
+
+						<FormField of={settingsForm} path={["id"]}>
+							{#snippet children(field)}
+								{@render inputControl(
+									"user-id",
+									"Hackatime ID",
+									field.props,
+									field.input,
+									field.errors,
+									{
+										autocomplete: "off",
+										spellcheck: false,
+										placeholder: "Username or ID",
+									},
+								)}
+							{/snippet}
+						</FormField>
+
+						<Field.Group class="grid gap-4 sm:grid-cols-2">
+							<FormField of={settingsForm} path={["yearMode"]}>
+								{#snippet children(field)}
+									{@render selectControl(
+										"year-mode",
+										"Time window",
+										yearOptions,
+										"Choose a time window",
+										field.props,
+										field.input,
+										(value) => {
+											if (value !== "custom") {
+												ensureValidField(
+													"customYear",
+													schemaDefaults.customYear,
+												);
+											}
+											field.onInput(value as YearMode);
+										},
+									)}
+								{/snippet}
+							</FormField>
+
+							{#if values.yearMode === "custom"}
+								<FormField
+									of={settingsForm}
+									path={["customYear"]}
+								>
+									{#snippet children(field)}
+										{@render inputControl(
+											"custom-year",
+											"Year",
+											field.props,
+											field.input,
+											field.errors,
+											{
+												type: "number",
+												min: 2010,
+												max: 2100,
+											},
+										)}
+									{/snippet}
+								</FormField>
+							{/if}
+						</Field.Group>
+
+						<Field.Group class="grid gap-4 sm:grid-cols-2">
+							<FormField of={settingsForm} path={["themeMode"]}>
+								{#snippet children(field)}
+									{@render selectControl(
+										"theme-mode",
+										"Theme",
+										themeOptions,
+										"Choose theme behavior",
+										field.props,
+										field.input,
+										(value) =>
+											field.onInput(value as ThemeMode),
+									)}
+								{/snippet}
+							</FormField>
+
+							{#if values.themeMode === "adaptive"}
+								<FormField of={settingsForm} path={["palette"]}>
+									{#snippet children(field)}
+										{@render selectControl(
+											"palette",
+											"Palette",
+											adaptivePaletteOptions,
+											"Choose a palette",
+											field.props,
+											field.input,
+											(value) =>
+												field.onInput(value as Palette),
+										)}
+									{/snippet}
+								</FormField>
+							{:else}
+								<FormField
+									of={settingsForm}
+									path={["fixedTheme"]}
+								>
+									{#snippet children(field)}
+										{@render selectControl(
+											"palette",
+											"Palette",
+											fixedPaletteOptions,
+											"Choose a palette",
+											field.props,
+											field.input,
+											(value) =>
+												field.onInput(
+													value as FixedTheme,
+												),
+										)}
+									{/snippet}
+								</FormField>
+							{/if}
+						</Field.Group>
+
+						<Separator />
+
+						<Field.Set>
+							<Field.Legend variant="label">Display</Field.Legend>
+							<Field.Group class="grid gap-4 sm:grid-cols-2">
+								<FormField
+									of={settingsForm}
+									path={["timezone"]}
+								>
+									{#snippet children(field)}
+										{@render inputControl(
+											"timezone",
+											"Timezone",
+											field.props,
+											values.useAutoTimezone
+												? localTimezone
+												: field.input,
+											field.errors,
+											{
+												readonly:
+													values.useAutoTimezone,
+												class: "sm:col-span-2",
+											},
+										)}
+									{/snippet}
+								</FormField>
+
+								<FormField
+									of={settingsForm}
+									path={["useAutoTimezone"]}
+								>
+									{#snippet children(field)}
+										{@render checkboxControl(
+											"auto-timezone",
+											"Use local timezone",
+											field.props,
+											field.input,
+											(checked) => {
+												if (checked)
+													ensureValidField(
+														"timezone",
+														schemaDefaults.timezone,
+													);
+												field.onInput(checked);
+											},
+											"sm:col-span-2",
+										)}
+									{/snippet}
+								</FormField>
+
+								<FormField
+									of={settingsForm}
+									path={["cellSize"]}
+								>
+									{#snippet children(field)}
+										{@render inputControl(
+											"cell-size",
+											"Cell size (px)",
+											field.props,
+											field.input,
+											field.errors,
+											{ type: "number", min: 1, max: 50 },
+										)}
+									{/snippet}
+								</FormField>
+
+								{#if values.graphType === "heatmap"}
+									<FormField
+										of={settingsForm}
+										path={["padding"]}
+									>
+										{#snippet children(field)}
+											{@render inputControl(
+												"cell-gap",
+												"Cell gap (px)",
+												field.props,
+												field.input,
+												field.errors,
+												{
+													type: "number",
+													min: 0,
+													max: 20,
+												},
+											)}
+										{/snippet}
+									</FormField>
+
+									<FormField
+										of={settingsForm}
+										path={["rounding"]}
+									>
+										{#snippet children(field)}
+											{@render inputControl(
+												"rounding",
+												"Corner rounding (%)",
+												field.props,
+												field.input,
+												field.errors,
+												{
+													type: "number",
+													min: 0,
+													max: 100,
+												},
+											)}
+										{/snippet}
+									</FormField>
+
+									<FormField
+										of={settingsForm}
+										path={["labels"]}
+									>
+										{#snippet children(field)}
+											{@render checkboxControl(
+												"labels",
+												"Show labels",
+												field.props,
+												field.input,
+												(checked) =>
+													field.onInput(checked),
+											)}
+										{/snippet}
+									</FormField>
+								{:else}
+									<FormField
+										of={settingsForm}
+										path={["dotSize"]}
+									>
+										{#snippet children(field)}
+											{@render inputControl(
+												"dot-size",
+												"Dot size (px)",
+												field.props,
+												field.input,
+												field.errors,
+												{
+													type: "number",
+													min: 1,
+													max: 40,
+												},
+											)}
+										{/snippet}
+									</FormField>
+
+									<FormField
+										of={settingsForm}
+										path={["speed"]}
+									>
+										{#snippet children(field)}
+											{@render inputControl(
+												"speed",
+												"Step speed (ms)",
+												field.props,
+												field.input,
+												field.errors,
+												{
+													type: "number",
+													min: 20,
+													max: 1000,
+													step: 10,
+												},
+											)}
+										{/snippet}
+									</FormField>
+
+									<FormField
+										of={settingsForm}
+										path={["snakeColor"]}
+									>
+										{#snippet children(field)}
+											{@render inputControl(
+												"snake-color",
+												"Snake color",
+												field.props,
+												field.input,
+												field.errors,
+												{ type: "color" },
+											)}
+										{/snippet}
+									</FormField>
+								{/if}
+							</Field.Group>
+						</Field.Set>
+
+						<Field.Set>
+							<Field.Legend variant="label">
+								Activity thresholds (%)
+							</Field.Legend>
+							<Field.Description>
+								Set the percentage cutoff for each color level
+								(Low &lt; Medium &lt; High).
+							</Field.Description>
+							<Field.Group class="grid grid-cols-3 gap-3">
+								<FormField
+									of={settingsForm}
+									path={["ranges", "low"]}
+								>
+									{#snippet children(field)}
+										{@render inputControl(
+											"range-low",
+											"Low",
+											field.props,
+											field.input,
+											field.errors,
+											{ type: "number", min: 1, max: 98 },
+										)}
+									{/snippet}
+								</FormField>
+
+								<FormField
+									of={settingsForm}
+									path={["ranges", "mid"]}
+								>
+									{#snippet children(field)}
+										{@render inputControl(
+											"range-mid",
+											"Medium",
+											field.props,
+											field.input,
+											field.errors,
+											{ type: "number", min: 2, max: 99 },
+										)}
+									{/snippet}
+								</FormField>
+
+								<FormField
+									of={settingsForm}
+									path={["ranges", "high"]}
+								>
+									{#snippet children(field)}
+										{@render inputControl(
+											"range-high",
+											"High",
+											field.props,
+											field.input,
+											field.errors,
+											{
+												type: "number",
+												min: 3,
+												max: 100,
+											},
+										)}
+									{/snippet}
+								</FormField>
+							</Field.Group>
+						</Field.Set>
+
+						<div class="flex gap-2">
+							<Button
+								type="button"
+								variant="outline"
+								onclick={resetSettings}
+								disabled={isDefault}
+							>
+								Reset
+							</Button>
+							<Button
+								type="submit"
+								disabled={!validSettings}
+								class="flex-1"
+							>
+								Refresh preview
+							</Button>
+						</div>
+					</Field.Group>
+				</Form>
+			</CardContent>
+		</Card>
+
+		<div class="grid min-w-0 content-start gap-6 lg:col-span-7">
+			<Card>
+				<CardHeader class="flex-row items-start justify-between">
+					<CardTitle>Preview</CardTitle>
+					{#if previewState === "error" && previewUrl}
+						<CardDescription
+							class="text-destructive"
+							aria-live="polite"
+						>
+							Could not update preview
+						</CardDescription>
+					{/if}
+				</CardHeader>
+				<CardContent class="grid gap-4">
+					{#if pendingPreview}
+						<div
+							class={previewFrameClass}
+							role="status"
+							aria-label="Updating preview"
+						>
+							<Skeleton
+								class="h-32 w-full sm:h-48"
+								aria-hidden="true"
+							/>
+						</div>
+					{:else if previewUrl}
+						<div
+							class="relative flex min-h-48 items-center justify-center sm:min-h-64"
+						>
+							{#if previewGraphType === "heatmap"}
+								<a
+									href={previewStandaloneUrl}
+									target="_blank"
+									rel="noopener noreferrer"
+									class={previewFrameClass}
+								>
+									{@render previewImage(
+										"Coding activity heatmap preview",
+									)}
+								</a>
+							{:else}
+								<div class={previewFrameClass}>
+									{@render previewImage(
+										"Animated coding activity snake preview",
+									)}
+								</div>
+							{/if}
+						</div>
+					{:else}
+						<Empty.Root>
+							<Empty.Header>
+								<Empty.Title>
+									{previewState === "error"
+										? "Preview unavailable"
+										: "No preview yet"}
+								</Empty.Title>
+								<Empty.Description>
+									{previewState === "error"
+										? "Check the Hackatime ID and try again."
+										: "Update the preview to see your activity."}
+								</Empty.Description>
+							</Empty.Header>
+						</Empty.Root>
+					{/if}
+					{#if pendingPreview}
+						{#key pendingPreview.revision}
+							<img
+								src={pendingPreview.url}
+								alt=""
+								aria-hidden="true"
+								class="sr-only"
+								onload={(event) =>
+									imageLoaded(
+										(
+											event.currentTarget as HTMLImageElement
+										).getAttribute("src") ?? "",
+									)}
+								onerror={(event) =>
+									imageFailed(
+										(
+											event.currentTarget as HTMLImageElement
+										).getAttribute("src") ?? "",
+									)}
+							/>
+						{/key}
+					{/if}
+				</CardContent>
+			</Card>
+
+			<Card>
+				<CardHeader>
+					<CardTitle>Embed code</CardTitle>
+					{#if !validSettings && embedCode}
+						<CardDescription>
+							Showing last valid embed code
+						</CardDescription>
+					{/if}
+				</CardHeader>
+				<CardContent>
+					{#if embedCode}
+						<CodeSnippet code={embedCode} class="w-full" />
+					{:else}
+						<p class="text-sm text-muted-foreground">
+							Fix the settings errors to generate embed code.
+						</p>
+					{/if}
+				</CardContent>
+			</Card>
 		</div>
-	</div>
+	</main>
 </div>

@@ -1,0 +1,25 @@
+{
+	"$schema": "./node_modules/oxlint/configuration_schema.json",
+	"categories": {
+		"correctness": "error",
+		"suspicious": "error"
+	},
+	"env": {
+		"browser": true,
+		"node": true
+	},
+	"overrides": [
+		{
+			"files": ["**/*.svelte"],
+			"globals": {
+				"$bindable": "readonly",
+				"$derived": "readonly",
+				"$effect": "readonly",
+				"$host": "readonly",
+				"$inspect": "readonly",
+				"$props": "readonly",
+				"$state": "readonly"
+			}
+		}
+	]
+}

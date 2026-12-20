@@ -1,6 +1,17 @@
 {
-  "name": "materiaq-workspace",
-  "private": true,
-  "workspaces": ["frontend"],
-  "packageManager": "bun@1.4.2"
+	"name": "materiaq-workspace",
+	"private": true,
+	"workspaces": [
+		"frontend"
+	],
+	"scripts": {
+		"lint": "oxlint frontend && bun --filter frontend check",
+		"format": "oxfmt package.json .oxlintrc.json .oxfmtrc.json frontend",
+		"format:check": "oxfmt --check package.json .oxlintrc.json .oxfmtrc.json frontend"
+	},
+	"devDependencies": {
+		"oxfmt": "^0.83.0",
+		"oxlint": "^1.98.0"
+	},
+	"packageManager": "bun@1.4.2"
 }

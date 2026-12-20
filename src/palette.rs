@@ -30,14 +30,6 @@ pub fn level_index(value: u32, max: u32, ranges: &[u32]) -> usize {
 }
 
 impl Palette {
-    fn get_color(&self, level: usize) -> Color {
-        self.colors[level]
-    }
-
-    pub fn calculate_color(&self, value: u32, max: u32, ranges: &[u32]) -> Color {
-        self.get_color(level_index(value, max, ranges))
-    }
-
     pub fn text_color(&self) -> Color {
         self.text_color
     }
