@@ -7,14 +7,14 @@ mod svg;
 mod tunnel;
 mod types;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::Deserialize;
 
 use self::solver::get_best_route;
 pub(crate) use self::svg::{DrawOptions, create_snake_svg, validate_css_color};
 use self::types::{Grid, default_snake};
 use crate::DayBuckets;
-use crate::palette::{PALETTES, get_palette};
+use crate::palette::{level_index, resolve_theme_palettes};
 
 const DEFAULT_ROWS: usize = 7;
 const DEFAULT_COLS: usize = 53;
@@ -35,7 +35,7 @@ pub struct SnakeParams {
     /// Cell size in pixels, 1-50.
     #[param(minimum = 1, maximum = 50, default = 14)]
     pub cell_size: Option<u32>,
-    /// Activity dot size in pixels, 1-40.
+    /// Activity dot size in pixels, 1-40 (clamped to cell_size).
     #[param(minimum = 1, maximum = 40, default = 10)]
     pub dot_size: Option<u32>,
     /// Animation step duration in milliseconds, 20-1000.
@@ -65,25 +65,7 @@ impl Default for SnakeParams {
 
 #[must_use]
 pub fn calculate_level(value: u32, max: u32, ranges: &[u32]) -> u8 {
-    if value < 60 || max == 0 {
-        return 0;
-    }
-
-    let [r4, r3, r2, ..] = ranges else {
-        return 1;
-    };
-
-    let scaled = u64::from(value) * 100;
-    let max = u64::from(max);
-    if scaled >= u64::from(*r4) * max {
-        4
-    } else if scaled >= u64::from(*r3) * max {
-        3
-    } else if scaled >= u64::from(*r2) * max {
-        2
-    } else {
-        1
-    }
+    level_index(value, max, ranges) as u8
 }
 
 #[must_use]
@@ -99,12 +81,20 @@ pub fn generate_snake_animation_svg(
         .max()
         .unwrap_or(0);
 
-    let mut grid = Grid::new(DEFAULT_COLS, DEFAULT_ROWS);
+    let start_offset = all_dates
+        .first()
+        .map_or(0, |d| d.weekday().num_days_from_sunday() as usize);
+    let cols = (all_dates.len() + start_offset)
+        .div_ceil(DEFAULT_ROWS)
+        .max(DEFAULT_COLS);
+
+    let mut grid = Grid::new(cols, DEFAULT_ROWS);
 
     for (i, date) in all_dates.iter().enumerate() {
-        let col = i / DEFAULT_ROWS;
-        let row = i % DEFAULT_ROWS;
-        if col < DEFAULT_COLS && row < DEFAULT_ROWS {
+        let slot = i + start_offset;
+        let col = slot / DEFAULT_ROWS;
+        let row = slot % DEFAULT_ROWS;
+        if col < cols && row < DEFAULT_ROWS {
             let seconds = *day_buckets.get(date).unwrap_or(&0);
             let level = calculate_level(seconds, max_duration, ranges);
             grid.set_color(col, row, level);
@@ -115,22 +105,12 @@ pub fn generate_snake_animation_svg(
     let mut solve_grid = grid.clone();
     let chain = get_best_route(&mut solve_grid, initial_snake);
 
-    let (palette, dark_palette) = match params.theme.as_str() {
-        "auto" => (
-            get_palette(PALETTES, "light"),
-            Some(get_palette(PALETTES, "dark")),
-        ),
-        "catppuccin" => (
-            get_palette(PALETTES, "catppuccin_light"),
-            Some(get_palette(PALETTES, "catppuccin_dark")),
-        ),
-        _ => (get_palette(PALETTES, &params.theme), None),
-    };
+    let (palette, dark_palette) = resolve_theme_palettes(&params.theme);
 
     let cell_size = (params.cell_size.unwrap_or(14) as f32).clamp(1.0, 50.0);
     let dot_size = params
         .dot_size
-        .map_or(cell_size * 0.75, |d| (d as f32).clamp(0.5, 40.0));
+        .map_or(cell_size * 0.75, |d| (d as f32).clamp(0.5, cell_size));
     let step_duration_ms = params.speed.unwrap_or(120).clamp(20, 1000);
 
     let color_snake = params

@@ -1,20 +1,41 @@
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 use chrono::Datelike;
 
+use crate::CACHE_HEADER;
 use crate::time::human_time;
 
-use crate::CACHE_HEADER;
+const SVG_CSP: HeaderValue =
+    HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'");
+const HTML_CSP: HeaderValue =
+    HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'");
+const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
+    HeaderName::from_static("cross-origin-resource-policy");
 
 pub fn build_headers(content_type: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    let content_type = HeaderValue::from_str(content_type)
+    let content_type_value = HeaderValue::from_str(content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(header::CONTENT_TYPE, content_type_value);
     headers.insert(header::CACHE_CONTROL, CACHE_HEADER);
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        CROSS_ORIGIN_RESOURCE_POLICY,
+        HeaderValue::from_static("cross-origin"),
+    );
+
+    if content_type == "image/svg+xml" {
+        headers.insert(header::CONTENT_SECURITY_POLICY, SVG_CSP);
+    } else if content_type == "text/html" {
+        headers.insert(header::CONTENT_SECURITY_POLICY, HTML_CSP);
+    }
+
     headers
 }
 
@@ -49,13 +70,13 @@ pub fn validate_ranges(ranges_str: &str) -> Result<[u32; 3], String> {
         let value = part.trim().parse::<u32>().map_err(|_| {
             "Invalid ranges parameter, must be three comma-separated integers".to_string()
         })?;
-        if value > 100 {
-            return Err("Invalid ranges parameter, values must be within 0 and 100".to_string());
+        if value == 0 || value > 100 {
+            return Err("Invalid ranges parameter, values must be within 1 and 100".to_string());
         }
         *slot = value;
     }
 
-    if !(ranges[0] > ranges[1] && ranges[1] > ranges[2] && ranges[2] > 0) {
+    if !(ranges[0] > ranges[1] && ranges[1] > ranges[2]) {
         return Err(
             "Invalid ranges parameter, must be three descending positive integers".to_string(),
         );
@@ -66,9 +87,7 @@ pub fn validate_ranges(ranges_str: &str) -> Result<[u32; 3], String> {
 
 #[inline(always)]
 pub fn format_color(r: u8, g: u8, b: u8) -> String {
-    if r == g && g == b && r.is_multiple_of(17) {
-        format!("#{:x}", r / 17)
-    } else if r.is_multiple_of(17) && g.is_multiple_of(17) && b.is_multiple_of(17) {
+    if r.is_multiple_of(17) && g.is_multiple_of(17) && b.is_multiple_of(17) {
         format!("#{:x}{:x}{:x}", r / 17, g / 17, b / 17)
     } else {
         format!("#{:02x}{:02x}{:02x}", r, g, b)

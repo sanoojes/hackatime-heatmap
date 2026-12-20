@@ -4,25 +4,33 @@ mod time;
 mod utils;
 mod validation;
 
-use axum::extract::{OriginalUri, Query, State};
-use axum::http::{HeaderMap as AxumHeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::body::Bytes;
+use axum::extract::{OriginalUri, Query, Request, State};
+use axum::http::{HeaderMap as AxumHeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Json;
+use axum::{Json, Router, ServiceExt};
 
 use chrono::{DateTime, Datelike, NaiveDate};
 use chrono_tz::Tz;
 
-use tower_http::compression::CompressionLayer;
-use tower_http::normalize_path::NormalizePathLayer;
-use tower_http::timeout::TimeoutLayer;
-
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::fmt::Write;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Semaphore;
+
+use tower::Layer;
 use tower_http::catch_panic::CatchPanicLayer;
-use tower_http::cors::CorsLayer;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::normalize_path::NormalizePathLayer;
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::timeout::TimeoutLayer;
 
 use metrics::{counter, histogram};
 
@@ -34,11 +42,11 @@ use utoipa_axum::routes;
 use utoipa_scalar::{Scalar, Servable};
 
 use svg::Document;
-use svg::node::element::{Group, Rectangle, Text, Title};
+use svg::node::element::{Group, Rectangle, Style, Text, Title};
 
-use moka::sync::Cache;
+use moka::future::Cache;
 
-use crate::palette::{PALETTES, get_palette};
+use crate::palette::{Color, Palette, level_index, resolve_theme_palettes};
 use crate::time::{create_timezone_date, generate_date_range, process_span_into_buckets};
 use crate::utils::{build_headers, format_cell_label, format_color, validate_ranges};
 use crate::validation::{
@@ -48,25 +56,36 @@ use crate::validation::{
 };
 
 const DEFAULT_ROWS: usize = 7;
-const DEFAULT_COLS: usize = 53;
 const MONTH_LABEL_HEIGHT: usize = 15;
 const WEEKDAY_LABEL_WIDTH: usize = 28;
 const LEGEND_HEIGHT: usize = 20;
+const MAX_LEGEND_BOX_SIZE: usize = 10;
 
 const MONTH_LABELS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 const WEEKDAY_LABELS: [(usize, &str); 3] = [(1, "Mon"), (3, "Wed"), (5, "Fri")];
-const RESPONSE_CACHE_DURATION_SECONDS: u64 = 60 * 15; // (15 minutes)
+const FONT_FAMILY: &str =
+    "-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif";
+
+const RESPONSE_CACHE_DURATION_SECONDS: u64 = 60 * 15; // 15 minutes
 const MAX_RESPONSE_CACHE_ENTRIES: u64 = 1000;
-const REQUEST_CACHE_DURATION_SECONDS: u64 = 60 * 15; // (15 minutes)
+const MAX_PNG_CACHE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+const REQUEST_CACHE_DURATION_SECONDS: u64 = 60 * 15; // 15 minutes
 const MAX_REQUEST_CACHE_ENTRIES: u64 = 200;
-const CACHE_HEADER: HeaderValue = HeaderValue::from_static("public, max-age=900"); // 15 minutes
+const NEGATIVE_CACHE_DURATION_SECONDS: u64 = 60; // 1 minute
+const MAX_NEGATIVE_CACHE_ENTRIES: u64 = 500;
+
+const CACHE_HEADER: HeaderValue = HeaderValue::from_static("public, max-age=900");
+const HTML_CACHE_HEADER: HeaderValue = HeaderValue::from_static("no-cache");
+const IMMUTABLE_CACHE_HEADER: HeaderValue =
+    HeaderValue::from_static("public, max-age=31536000, immutable");
+const STATIC_CACHE_HEADER: HeaderValue = HeaderValue::from_static("public, max-age=3600");
+
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_UPSTREAM_BODY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PNG_PIXELS: u64 = 16_000_000;
-const DEFAULT_FRONTEND_URL: &str = "https://hackatime-heatmap-preview.sanooj.uk";
-const FRONTEND_URL_ENV: &str = "FRONTEND_URL";
+const STATIC_DIR_ENV: &str = "STATIC_DIR";
 
 const TEMPLATE: &str = include_str!("template.html");
 
@@ -91,7 +110,28 @@ static SVG_OPTIONS: LazyLock<resvg::usvg::Options<'static>> = LazyLock::new(|| {
     options
 });
 
-fn svg_to_png(svg_str: &str) -> Result<Vec<u8>, String> {
+#[derive(Clone)]
+struct CachedIndex {
+    body: Bytes,
+    etag: HeaderValue,
+}
+
+impl CachedIndex {
+    fn from_bytes(body: Bytes) -> Self {
+        let mut hasher = DefaultHasher::new();
+        body.hash(&mut hasher);
+        let etag_str = format!("\"{:016x}\"", hasher.finish());
+        let etag =
+            HeaderValue::from_str(&etag_str).unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+        Self { body, etag }
+    }
+}
+
+fn color_hex(c: Color) -> String {
+    format_color(c.0, c.1, c.2)
+}
+
+fn svg_to_png(svg_str: &str) -> Result<Bytes, String> {
     let tree = resvg::usvg::Tree::from_str(svg_str, &SVG_OPTIONS)
         .map_err(|e| format!("Failed to parse SVG: {}", e))?;
     let size = tree.size();
@@ -112,16 +152,20 @@ fn svg_to_png(svg_str: &str) -> Result<Vec<u8>, String> {
     );
     pixmap
         .encode_png()
+        .map(Bytes::from)
         .map_err(|e| format!("Failed to encode PNG: {}", e))
 }
 
 #[derive(Clone)]
 struct AppState {
     http_client: reqwest::Client,
-    frontend_url: String,
-    response_cache: Cache<SvgParams, String>,
-    request_cache: Cache<UserDateRange, DayBuckets>,
-    snake_response_cache: Cache<snake::SnakeParams, String>,
+    index_html: Option<CachedIndex>,
+    render_semaphore: Arc<Semaphore>,
+    response_cache: Cache<SvgParams, Arc<String>>,
+    png_cache: Cache<SvgParams, Bytes>,
+    request_cache: Cache<UserDateRange, Arc<DayBuckets>>,
+    negative_cache: Cache<UserDateRange, FetchUserSpansError>,
+    snake_response_cache: Cache<snake::SnakeParams, Arc<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -135,9 +179,9 @@ struct UserDateRange {
 #[serde(default)]
 #[into_params(parameter_in = Query)]
 struct ExtraParams {
-    /// Embed the output in a standalone HTML page (`text/html`).
+    /// Embed the output in a standalone HTML page (`text/html`). Overrides `format=png`.
     standalone: bool,
-    /// Output format for the heatmap endpoint. Slack user agents force PNG.
+    /// Output format for the heatmap endpoint. Slack user agents force PNG (unless `standalone=true`).
     #[param(inline)]
     format: OutputFormat,
 }
@@ -210,7 +254,7 @@ struct Span {
     duration: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FetchUserSpansError {
     DisabledPublicStats,
     Fetch,
@@ -227,6 +271,15 @@ impl FetchUserSpansError {
             Self::Api => "Upstream API error",
         }
     }
+
+    fn http_meta(self) -> (StatusCode, &'static str, &'static str) {
+        match self {
+            Self::DisabledPublicStats => (StatusCode::FORBIDDEN, "403", "disabled_public_stats"),
+            Self::Fetch | Self::Parse | Self::Api => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "500", "upstream_failure")
+            }
+        }
+    }
 }
 
 type DayBuckets = HashMap<NaiveDate, u32>;
@@ -240,6 +293,75 @@ fn embed_page(svg: &str, standalone: bool) -> String {
     TEMPLATE.replace("{{SVG_CONTENT}}", svg)
 }
 
+fn serve_index_html(index: &CachedIndex, req_headers: &AxumHeaderMap) -> Response {
+    let mut headers = AxumHeaderMap::new();
+    headers.insert(header::ETAG, index.etag.clone());
+    headers.insert(header::CACHE_CONTROL, HTML_CACHE_HEADER);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+
+    let if_none_match = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    if let Some(etag_list) = if_none_match
+        && let Ok(current) = index.etag.to_str()
+        && etag_list
+            .split(',')
+            .any(|tag| tag.trim() == current || tag.trim() == "*")
+    {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    (StatusCode::OK, headers, index.body.clone()).into_response()
+}
+
+async fn static_cache_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    let mut resp = next.run(req).await;
+
+    if !resp.status().is_success() && resp.status() != StatusCode::NOT_MODIFIED {
+        return resp;
+    }
+
+    let is_html = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/html"));
+
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+
+    if is_html || path.ends_with(".html") {
+        headers.insert(header::CACHE_CONTROL, HTML_CACHE_HEADER);
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    } else if path.starts_with("/_app/immutable/") {
+        headers.insert(header::CACHE_CONTROL, IMMUTABLE_CACHE_HEADER);
+    } else {
+        headers.insert(header::CACHE_CONTROL, STATIC_CACHE_HEADER);
+    }
+
+    resp
+}
+
 fn bad_request(
     request_start: Instant,
     error_label: &'static str,
@@ -249,6 +371,17 @@ fn bad_request(
     histogram!("heatmap_http_request_duration_seconds", "status" => "400")
         .record(request_start.elapsed().as_secs_f64());
     (StatusCode::BAD_REQUEST, message.into()).into_response()
+}
+
+fn internal_error(
+    request_start: Instant,
+    error_label: &'static str,
+    message: impl Into<String>,
+) -> Response {
+    counter!("heatmap_http_requests_errors_total", "error" => error_label).increment(1);
+    histogram!("heatmap_http_request_duration_seconds", "status" => "500")
+        .record(request_start.elapsed().as_secs_f64());
+    (StatusCode::INTERNAL_SERVER_ERROR, message.into()).into_response()
 }
 
 async fn fetch_user_spans(
@@ -296,13 +429,28 @@ async fn fetch_user_spans(
         return Err(FetchUserSpansError::Fetch);
     }
 
-    let resp = resp.error_for_status().map_err(|err| {
+    let mut resp = resp.error_for_status().map_err(|err| {
         tracing::error!("Upstream returned an error status: {:?}", err);
         counter!("heatmap_upstream_errors_total", "type" => "fetch").increment(1);
         FetchUserSpansError::Fetch
     })?;
 
-    let json_resp = resp.json::<RequestData>().await.map_err(|err| {
+    // Stream chunks to enforce cap even when Transfer-Encoding: chunked omits Content-Length.
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        tracing::error!("Error reading upstream body: {:?}", err);
+        counter!("heatmap_upstream_errors_total", "type" => "fetch").increment(1);
+        FetchUserSpansError::Fetch
+    })? {
+        if (body.len() as u64).saturating_add(chunk.len() as u64) > MAX_UPSTREAM_BODY_BYTES {
+            tracing::error!("Upstream chunked response exceeds maximum size");
+            counter!("heatmap_upstream_errors_total", "type" => "fetch").increment(1);
+            return Err(FetchUserSpansError::Fetch);
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    let json_resp: RequestData = serde_json::from_slice(&body).map_err(|err| {
         tracing::error!("Error parsing JSON: {:?}", err);
         counter!("heatmap_upstream_errors_total", "type" => "parse").increment(1);
         FetchUserSpansError::Parse
@@ -310,11 +458,11 @@ async fn fetch_user_spans(
 
     match json_resp.error.as_str() {
         "user has disabled public stats" => {
-            tracing::warn!("User {} has disabled public stats", user_range.id);
+            tracing::warn!(id = %user_range.id, "User has disabled public stats");
             counter!("heatmap_upstream_errors_total", "type" => "privacy").increment(1);
             return Err(FetchUserSpansError::DisabledPublicStats);
         }
-        "" => {} // no error, continue
+        "" => {}
         other => {
             tracing::error!("Upstream API error: {}", other);
             counter!("heatmap_upstream_errors_total", "type" => "api").increment(1);
@@ -327,6 +475,73 @@ async fn fetch_user_spans(
     Ok(json_resp.spans)
 }
 
+async fn get_day_buckets(
+    state: &AppState,
+    user_range: UserDateRange,
+    tz: Tz,
+) -> Result<Arc<DayBuckets>, FetchUserSpansError> {
+    if let Some(err) = state.negative_cache.get(&user_range).await {
+        counter!("heatmap_cache_hits_total", "cache" => "negative").increment(1);
+        return Err(err);
+    }
+
+    if state.request_cache.contains_key(&user_range) {
+        counter!("heatmap_cache_hits_total", "cache" => "request").increment(1);
+    }
+
+    let client = state.http_client.clone();
+    let negative_cache = state.negative_cache.clone();
+    let range_for_fetch = user_range.clone();
+
+    state
+        .request_cache
+        .try_get_with(user_range, async move {
+            let spans = match fetch_user_spans(&client, &range_for_fetch).await {
+                Ok(spans) => spans,
+                Err(err) => {
+                    negative_cache.insert(range_for_fetch, err).await;
+                    return Err(err);
+                }
+            };
+
+            let mut day_buckets: DayBuckets = HashMap::new();
+            for span in &spans {
+                process_span_into_buckets(span, &tz, &mut day_buckets);
+            }
+            Ok(Arc::new(day_buckets))
+        })
+        .await
+        .map_err(|err| *err)
+}
+
+async fn get_or_render_png(
+    state: &AppState,
+    params: &SvgParams,
+    svg: Arc<String>,
+) -> Result<Bytes, String> {
+    if let Some(cached) = state.png_cache.get(params).await {
+        counter!("heatmap_cache_hits_total", "cache" => "png").increment(1);
+        return Ok(cached);
+    }
+
+    counter!("heatmap_cache_misses_total", "cache" => "png").increment(1);
+    let semaphore = state.render_semaphore.clone();
+
+    state
+        .png_cache
+        .try_get_with(params.clone(), async move {
+            let _permit = semaphore
+                .acquire_owned()
+                .await
+                .map_err(|_| "Render queue closed".to_string())?;
+            tokio::task::spawn_blocking(move || svg_to_png(&svg))
+                .await
+                .map_err(|e| format!("PNG render task failed: {}", e))?
+        })
+        .await
+        .map_err(|err| err.to_string())
+}
+
 fn create_svg_document(
     all_dates: &[NaiveDate],
     day_buckets: &DayBuckets,
@@ -337,13 +552,21 @@ fn create_svg_document(
     let padding = params.padding;
     let show_labels = params.labels;
 
+    let start_offset = all_dates
+        .first()
+        .map_or(0, |d| d.weekday().num_days_from_sunday() as usize);
+    let cols = (all_dates.len() + start_offset).div_ceil(DEFAULT_ROWS);
+
     let weekday_width = if show_labels { WEEKDAY_LABEL_WIDTH } else { 0 };
     let month_height = if show_labels { MONTH_LABEL_HEIGHT } else { 0 };
+    let legend_box_size = cell_size.min(MAX_LEGEND_BOX_SIZE);
+    let legend_width = 28 + 5 * (legend_box_size + 2) + 28;
     let legend_height = if show_labels { LEGEND_HEIGHT } else { 0 };
 
-    let grid_width = DEFAULT_COLS * (cell_size + padding);
+    let grid_width = cols * (cell_size + padding);
     let grid_height = DEFAULT_ROWS * (cell_size + padding);
-    let total_width = weekday_width + grid_width + if show_labels { 3 } else { 0 };
+    let total_width = (weekday_width + grid_width + if show_labels { 3 } else { 0 })
+        .max(if show_labels { legend_width } else { 0 });
     let total_height = month_height + grid_height + legend_height;
 
     let mut document = Document::new()
@@ -351,40 +574,59 @@ fn create_svg_document(
         .set("height", total_height)
         .set("viewBox", format!("0 0 {} {}", total_width, total_height));
 
-    let mut values: Vec<u32> = all_dates
+    let max_duration = all_dates
         .iter()
         .map(|date| *day_buckets.get(date).unwrap_or(&0))
-        .collect();
-    values.sort_unstable();
-    let max_duration = *values.last().unwrap_or(&0);
+        .max()
+        .unwrap_or(0);
 
-    let selected_palette = get_palette(PALETTES, &params.theme);
-    let text_color = selected_palette.text_color();
-    let text_color_str = format_color(text_color.0, text_color.1, text_color.2);
+    let (palette, dark_palette) = resolve_theme_palettes(&params.theme);
+    let text_color_str = color_hex(palette.text_color());
+    let has_dynamic_theme = dark_palette.is_some();
+
+    if let Some(dp) = dark_palette {
+        let mut css = format!(
+            "@media(prefers-color-scheme:dark){{.t{{fill:{}}}",
+            color_hex(dp.text_color())
+        );
+        for (i, c) in dp.all_colors().iter().enumerate() {
+            let _ = write!(css, ".l{i}{{fill:{}}}", color_hex(*c));
+        }
+        css.push('}');
+        document = document.add(Style::new(css));
+    }
 
     if show_labels {
         let month_group = create_month_labels(
             all_dates,
+            start_offset,
             &text_color_str,
+            has_dynamic_theme,
             cell_size,
             padding,
             weekday_width,
         );
         document = document.add(month_group);
 
-        let weekday_group =
-            create_weekday_labels(&text_color_str, cell_size, padding, month_height);
+        let weekday_group = create_weekday_labels(
+            &text_color_str,
+            has_dynamic_theme,
+            cell_size,
+            padding,
+            month_height,
+        );
         document = document.add(weekday_group);
     }
 
     for (i, date) in all_dates.iter().enumerate() {
         let rect = create_cell_rectangle(
-            i,
+            i + start_offset,
             date,
             day_buckets,
             max_duration,
             ranges,
-            selected_palette,
+            palette,
+            has_dynamic_theme,
             params,
             weekday_width,
             month_height,
@@ -394,11 +636,14 @@ fn create_svg_document(
 
     if show_labels {
         let legend_group = create_legend(
-            selected_palette,
+            palette,
             &text_color_str,
+            has_dynamic_theme,
             cell_size,
             padding,
-            weekday_width,
+            legend_box_size,
+            legend_width,
+            total_width,
             month_height,
         );
         document = document.add(legend_group);
@@ -409,7 +654,9 @@ fn create_svg_document(
 
 fn create_month_labels(
     all_dates: &[NaiveDate],
+    start_offset: usize,
     text_color: &str,
+    has_dynamic_theme: bool,
     cell_size: usize,
     padding: usize,
     weekday_width: usize,
@@ -418,8 +665,9 @@ fn create_month_labels(
     let mut last_month: Option<u32> = None;
 
     for (i, date) in all_dates.iter().enumerate() {
-        let col = i / DEFAULT_ROWS;
-        let row = i % DEFAULT_ROWS;
+        let slot = i + start_offset;
+        let col = slot / DEFAULT_ROWS;
+        let row = slot % DEFAULT_ROWS;
 
         if row == 0 {
             let month = date.month();
@@ -427,12 +675,15 @@ fn create_month_labels(
                 last_month = Some(month);
                 let x = weekday_width + col * (cell_size + padding);
                 let label = MONTH_LABELS[(month - 1) as usize];
-                let text = Text::new(label)
+                let mut text = Text::new(label)
                     .set("x", x)
                     .set("y", 10)
                     .set("fill", text_color)
                     .set("font-size", "10px")
-                    .set("font-family", "-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif");
+                    .set("font-family", FONT_FAMILY);
+                if has_dynamic_theme {
+                    text = text.set("class", "t");
+                }
                 group = group.add(text);
             }
         }
@@ -442,6 +693,7 @@ fn create_month_labels(
 
 fn create_weekday_labels(
     text_color: &str,
+    has_dynamic_theme: bool,
     cell_size: usize,
     padding: usize,
     month_height: usize,
@@ -450,65 +702,73 @@ fn create_weekday_labels(
 
     for (row, label) in WEEKDAY_LABELS {
         let y = month_height + row * (cell_size + padding) + cell_size;
-        let text = Text::new(label)
+        let mut text = Text::new(label)
             .set("x", 0)
             .set("y", y)
             .set("fill", text_color)
             .set("font-size", "10px")
-            .set("font-family", "-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif");
+            .set("font-family", FONT_FAMILY);
+        if has_dynamic_theme {
+            text = text.set("class", "t");
+        }
         group = group.add(text);
     }
     group
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_legend(
-    palette: &palette::Palette,
+    palette: &Palette,
     text_color: &str,
+    has_dynamic_theme: bool,
     cell_size: usize,
     padding: usize,
-    weekday_width: usize,
+    legend_box_size: usize,
+    legend_width: usize,
+    total_width: usize,
     month_height: usize,
 ) -> Group {
     let mut group = Group::new();
-    let legend_y = month_height + DEFAULT_ROWS * (cell_size + padding) + 8;
-    let legend_start_x =
-        (weekday_width + DEFAULT_COLS * (cell_size + padding)).saturating_sub(120);
+    let legend_y = month_height + DEFAULT_ROWS * (cell_size + padding) + 6;
+    let legend_start_x = total_width.saturating_sub(legend_width);
 
-    let less_text = Text::new("Less")
+    let mut less_text = Text::new("Less")
         .set("x", legend_start_x)
-        .set("y", legend_y + 9)
+        .set("y", legend_y + legend_box_size.saturating_sub(1))
         .set("fill", text_color)
         .set("font-size", "10px")
-        .set(
-            "font-family",
-            "-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif",
-        );
+        .set("font-family", FONT_FAMILY);
+    if has_dynamic_theme {
+        less_text = less_text.set("class", "t");
+    }
     group = group.add(less_text);
 
     let colors = palette.all_colors();
     let box_start_x = legend_start_x + 28;
     for (i, color) in colors.iter().enumerate() {
-        let color_str = format_color(color.0, color.1, color.2);
-        let rect = Rectangle::new()
-            .set("x", box_start_x + i * (cell_size + 2))
+        let mut rect = Rectangle::new()
+            .set("x", box_start_x + i * (legend_box_size + 2))
             .set("y", legend_y)
-            .set("width", cell_size)
-            .set("height", cell_size)
-            .set("fill", color_str)
+            .set("width", legend_box_size)
+            .set("height", legend_box_size)
+            .set("fill", color_hex(*color))
             .set("rx", 2)
             .set("ry", 2);
+        if has_dynamic_theme {
+            rect = rect.set("class", format!("l{i}"));
+        }
         group = group.add(rect);
     }
 
-    let more_text = Text::new("More")
-        .set("x", box_start_x + 5 * (cell_size + 2) + 2)
-        .set("y", legend_y + 9)
+    let mut more_text = Text::new("More")
+        .set("x", box_start_x + 5 * (legend_box_size + 2) + 2)
+        .set("y", legend_y + legend_box_size.saturating_sub(1))
         .set("fill", text_color)
         .set("font-size", "10px")
-        .set(
-            "font-family",
-            "-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif",
-        );
+        .set("font-family", FONT_FAMILY);
+    if has_dynamic_theme {
+        more_text = more_text.set("class", "t");
+    }
     group = group.add(more_text);
 
     group
@@ -516,12 +776,13 @@ fn create_legend(
 
 #[allow(clippy::too_many_arguments)]
 fn create_cell_rectangle(
-    index: usize,
+    slot: usize,
     date: &NaiveDate,
     day_buckets: &DayBuckets,
     max_duration: u32,
     ranges: &[u32],
-    palette: &palette::Palette,
+    palette: &Palette,
+    has_dynamic_theme: bool,
     params: &SvgParams,
     weekday_width: usize,
     month_height: usize,
@@ -531,17 +792,16 @@ fn create_cell_rectangle(
     let radius = (params.rounding.min(100) as f32 / 200.0) * cell_size as f32;
 
     let seconds = *day_buckets.get(date).unwrap_or(&0);
-    let col = index / DEFAULT_ROWS;
-    let row = index % DEFAULT_ROWS;
+    let col = slot / DEFAULT_ROWS;
+    let row = slot % DEFAULT_ROWS;
     let x = weekday_width + col * (cell_size + padding);
     let y = month_height + row * (cell_size + padding);
 
-    let color = palette.calculate_color(seconds, max_duration, ranges);
-    let color_str = format_color(color.0, color.1, color.2);
-
+    let level = level_index(seconds, max_duration, ranges);
+    let color_str = color_hex(palette.all_colors()[level]);
     let label = format_cell_label(date, seconds);
 
-    let rect = Rectangle::new()
+    let mut rect = Rectangle::new()
         .set("x", x)
         .set("y", y)
         .set("width", cell_size)
@@ -549,9 +809,11 @@ fn create_cell_rectangle(
         .set("fill", color_str)
         .set("rx", radius)
         .set("ry", radius);
+    if has_dynamic_theme {
+        rect = rect.set("class", format!("l{level}"));
+    }
 
-    let title = Title::new(&label);
-    rect.add(title)
+    rect.add(Title::new(&label))
 }
 
 fn is_slack_user_agent(headers: &AxumHeaderMap) -> bool {
@@ -563,7 +825,7 @@ fn is_slack_user_agent(headers: &AxumHeaderMap) -> bool {
 
 /// Root endpoint.
 ///
-/// Redirects to the frontend when called without query parameters. When `id`
+/// Serves the static frontend when called without query parameters. When `id`
 /// and other query parameters are supplied, renders the requested heatmap.
 #[utoipa::path(
     get,
@@ -571,14 +833,14 @@ fn is_slack_user_agent(headers: &AxumHeaderMap) -> bool {
     tag = "heatmap",
     params(SvgParams, ExtraParams),
     responses(
-        (status = 307, description = "Redirects to the frontend when no query parameters are supplied"),
-        (status = 200, description = "Rendered SVG, PNG, or standalone HTML heatmap", content(
+        (status = 200, description = "Frontend page or rendered SVG, PNG, or standalone HTML heatmap", content(
             (String = "image/svg+xml"),
             (String = "image/png"),
             (String = "text/html")
         )),
         (status = 400, description = "Invalid query parameter", body = String),
         (status = 403, description = "User has disabled public stats", body = String),
+        (status = 404, description = "Static frontend not found", body = String),
         (status = 500, description = "Upstream failure or rendering error", body = String)
     )
 )]
@@ -590,31 +852,27 @@ async fn root_handler(
     OriginalUri(uri): OriginalUri,
 ) -> Response {
     if uri.query().is_none_or(|query| query.trim().is_empty()) {
-        return Redirect::temporary(state.frontend_url.as_str()).into_response();
+        if let Some(index) = &state.index_html {
+            return serve_index_html(index, &headers);
+        }
+        return (StatusCode::NOT_FOUND, "Frontend not found").into_response();
     }
 
-    make_heatmap_svg(State(state), headers, Query(params), Query(extra), OriginalUri(uri)).await
+    make_heatmap_svg(state, headers, params, extra, uri.path()).await
 }
 
 async fn make_heatmap_svg(
-    State(state): State<AppState>,
+    state: AppState,
     headers: AxumHeaderMap,
-    Query(params): Query<SvgParams>,
-    Query(extra): Query<ExtraParams>,
-    OriginalUri(uri): OriginalUri,
+    mut params: SvgParams,
+    extra: ExtraParams,
+    path: &str,
 ) -> Response {
-    let mut params = params;
     let request_start = Instant::now();
     counter!("heatmap_http_requests_total").increment(1);
 
-    tracing::info!("Request: {}", uri);
-
     let Some(raw_id) = params.id.as_deref() else {
-        return bad_request(
-            request_start,
-            "missing_id",
-            "Missing required parameter: id",
-        );
+        return bad_request(request_start, "missing_id", "Missing required parameter: id");
     };
     let id = match validate_id(raw_id) {
         Ok(id) => id.to_string(),
@@ -638,6 +896,8 @@ async fn make_heatmap_svg(
         "image/svg+xml"
     };
 
+    tracing::info!(path, id = %id, format = ?output_format, standalone = extra.standalone, "Heatmap request");
+
     let ranges = match validate_ranges(&params.ranges) {
         Ok(r) => r,
         Err(err) => return bad_request(request_start, "invalid_ranges", err),
@@ -647,7 +907,7 @@ async fn make_heatmap_svg(
     let tz = match validate_timezone(&params.timezone) {
         Ok(tz) => tz,
         Err(err) => {
-            tracing::warn!("Unsupported timezone: {}", params.timezone);
+            tracing::warn!("Unsupported timezone");
             return bad_request(request_start, "invalid_timezone", err);
         }
     };
@@ -675,8 +935,7 @@ async fn make_heatmap_svg(
         return bad_request(request_start, "invalid_rounding", err);
     }
 
-    let now_utc = chrono::Utc::now();
-    let now_local = now_utc.with_timezone(&tz);
+    let now_local = chrono::Utc::now().with_timezone(&tz);
     let today = now_local.date_naive();
     let (start_date, end_date) = match resolve_date_range(params.year.as_deref(), today) {
         Ok(range) => range,
@@ -690,64 +949,40 @@ async fn make_heatmap_svg(
         Ok(ts) => ts,
         Err(err) => {
             tracing::error!("Invalid start date: {}", err);
-            counter!("heatmap_http_requests_errors_total", "error" => "invalid_start_date")
-                .increment(1);
-            histogram!("heatmap_http_request_duration_seconds", "status" => "500")
-                .record(request_start.elapsed().as_secs_f64());
-            return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+            return internal_error(request_start, "invalid_start_date", err);
         }
     };
     let end_time = match create_timezone_date(&tz, &end_date, 23, 59, 59) {
         Ok(ts) => ts,
         Err(err) => {
             tracing::error!("Invalid end date: {}", err);
-            counter!("heatmap_http_requests_errors_total", "error" => "invalid_end_date")
-                .increment(1);
-            histogram!("heatmap_http_request_duration_seconds", "status" => "500")
-                .record(request_start.elapsed().as_secs_f64());
-            return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+            return internal_error(request_start, "invalid_end_date", err);
         }
     };
 
-    if let Some(svg_content) = state.response_cache.get(&params) {
-        counter!("heatmap_cache_hits_total", "cache" => "response").increment(1);
+    let wants_png = output_format == OutputFormat::Png && !extra.standalone;
+    if wants_png && let Some(png) = state.png_cache.get(&params).await {
+        counter!("heatmap_cache_hits_total", "cache" => "png").increment(1);
         histogram!("heatmap_http_request_duration_seconds", "status" => "200")
             .record(request_start.elapsed().as_secs_f64());
-        if output_format == OutputFormat::Png && !extra.standalone {
-            return match svg_to_png(&svg_content) {
-                Ok(png) => (StatusCode::OK, build_headers(content_type), png).into_response(),
-                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-            };
-        }
-        let svg_buf = embed_page(&svg_content, extra.standalone);
-        return (StatusCode::OK, build_headers(content_type), svg_buf).into_response();
+        return (StatusCode::OK, build_headers(content_type), png).into_response();
     }
 
-    counter!("heatmap_cache_misses_total", "cache" => "response").increment(1);
-
-    let user_range = UserDateRange {
-        id: id.clone(),
-        start: start_time,
-        end: end_time,
-    };
-
-    let day_buckets = if let Some(cached) = state.request_cache.get(&user_range) {
-        counter!("heatmap_cache_hits_total", "cache" => "request").increment(1);
+    let svg_content = if let Some(cached) = state.response_cache.get(&params).await {
+        counter!("heatmap_cache_hits_total", "cache" => "response").increment(1);
         cached
     } else {
-        let spans = match fetch_user_spans(&state.http_client, &user_range).await {
-            Ok(s) => s,
+        counter!("heatmap_cache_misses_total", "cache" => "response").increment(1);
+        let user_range = UserDateRange {
+            id,
+            start: start_time,
+            end: end_time,
+        };
+
+        let day_buckets = match get_day_buckets(&state, user_range, tz).await {
+            Ok(buckets) => buckets,
             Err(err) => {
-                let (status, status_label, error_label) = match err {
-                    FetchUserSpansError::DisabledPublicStats => {
-                        (StatusCode::FORBIDDEN, "403", "disabled_public_stats")
-                    }
-                    FetchUserSpansError::Fetch
-                    | FetchUserSpansError::Parse
-                    | FetchUserSpansError::Api => {
-                        (StatusCode::INTERNAL_SERVER_ERROR, "500", "upstream_failure")
-                    }
-                };
+                let (status, status_label, error_label) = err.http_meta();
                 counter!("heatmap_http_requests_errors_total", "error" => error_label).increment(1);
                 histogram!("heatmap_http_request_duration_seconds", "status" => status_label)
                     .record(request_start.elapsed().as_secs_f64());
@@ -755,31 +990,36 @@ async fn make_heatmap_svg(
             }
         };
 
-        let mut day_buckets: DayBuckets = HashMap::new();
-        for span in &spans {
-            process_span_into_buckets(span, &tz, &mut day_buckets);
-        }
-        state.request_cache.insert(user_range, day_buckets.clone());
-        day_buckets
+        let params_for_build = params.clone();
+        state
+            .response_cache
+            .get_with(params.clone(), async move {
+                let all_dates = generate_date_range(start_date, end_date);
+                Arc::new(create_svg_document(
+                    &all_dates,
+                    &day_buckets,
+                    &ranges,
+                    &params_for_build,
+                ))
+            })
+            .await
     };
 
-    let all_dates = generate_date_range(start_date, end_date);
-    let svg_content = create_svg_document(&all_dates, &day_buckets, &ranges, &params);
-
-    state.response_cache.insert(params, svg_content.clone());
-
-    histogram!("heatmap_http_request_duration_seconds", "status" => "200")
-        .record(request_start.elapsed().as_secs_f64());
-
-    if output_format == OutputFormat::Png && !extra.standalone {
-        return match svg_to_png(&svg_content) {
-            Ok(png) => (StatusCode::OK, build_headers(content_type), png).into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    if wants_png {
+        return match get_or_render_png(&state, &params, svg_content).await {
+            Ok(png) => {
+                histogram!("heatmap_http_request_duration_seconds", "status" => "200")
+                    .record(request_start.elapsed().as_secs_f64());
+                (StatusCode::OK, build_headers(content_type), png).into_response()
+            }
+            Err(e) => internal_error(request_start, "png_render_error", e),
         };
     }
 
-    let svg_buf = embed_page(&svg_content, extra.standalone);
-    (StatusCode::OK, build_headers(content_type), svg_buf).into_response()
+    histogram!("heatmap_http_request_duration_seconds", "status" => "200")
+        .record(request_start.elapsed().as_secs_f64());
+    let body = embed_page(&svg_content, extra.standalone);
+    (StatusCode::OK, build_headers(content_type), body).into_response()
 }
 
 /// Animated snake SVG endpoint.
@@ -799,21 +1039,14 @@ async fn make_heatmap_svg(
 )]
 async fn make_snake_svg(
     State(state): State<AppState>,
-    Query(params): Query<snake::SnakeParams>,
+    Query(mut params): Query<snake::SnakeParams>,
     OriginalUri(uri): OriginalUri,
 ) -> Response {
-    let mut params = params;
     let request_start = Instant::now();
     counter!("heatmap_http_requests_total", "type" => "snake").increment(1);
 
-    tracing::info!("Snake request: {}", uri);
-
     let Some(raw_id) = params.id.as_deref() else {
-        return bad_request(
-            request_start,
-            "missing_id",
-            "Missing required parameter: id",
-        );
+        return bad_request(request_start, "missing_id", "Missing required parameter: id");
     };
     let id = match validate_id(raw_id) {
         Ok(id) => id.to_string(),
@@ -821,6 +1054,7 @@ async fn make_snake_svg(
     };
     params.id = Some(id.clone());
 
+    tracing::info!(path = uri.path(), id = %id, "Snake request");
     counter!("heatmap_user_requests_total").increment(1);
 
     let speed = match validate_speed(params.speed) {
@@ -838,7 +1072,7 @@ async fn make_snake_svg(
     let tz = match validate_timezone(&params.timezone) {
         Ok(tz) => tz,
         Err(err) => {
-            tracing::warn!("Unsupported timezone: {}", params.timezone);
+            tracing::warn!("Unsupported timezone");
             return bad_request(request_start, "invalid_timezone", err);
         }
     };
@@ -871,8 +1105,7 @@ async fn make_snake_svg(
     };
     params.snake_color = snake_color;
 
-    let now_utc = chrono::Utc::now();
-    let now_local = now_utc.with_timezone(&tz);
+    let now_local = chrono::Utc::now().with_timezone(&tz);
     let today = now_local.date_naive();
     let (start_date, end_date) = match resolve_date_range(params.year.as_deref(), today) {
         Ok(range) => range,
@@ -886,84 +1119,85 @@ async fn make_snake_svg(
         Ok(ts) => ts,
         Err(err) => {
             tracing::error!("Invalid start date: {}", err);
-            counter!("heatmap_http_requests_errors_total", "error" => "invalid_start_date")
-                .increment(1);
-            histogram!("heatmap_http_request_duration_seconds", "status" => "500")
-                .record(request_start.elapsed().as_secs_f64());
-            return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+            return internal_error(request_start, "invalid_start_date", err);
         }
     };
     let end_time = match create_timezone_date(&tz, &end_date, 23, 59, 59) {
         Ok(ts) => ts,
         Err(err) => {
             tracing::error!("Invalid end date: {}", err);
-            counter!("heatmap_http_requests_errors_total", "error" => "invalid_end_date")
-                .increment(1);
-            histogram!("heatmap_http_request_duration_seconds", "status" => "500")
-                .record(request_start.elapsed().as_secs_f64());
-            return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+            return internal_error(request_start, "invalid_end_date", err);
         }
     };
 
-    if let Some(svg_content) = state.snake_response_cache.get(&params) {
+    if let Some(svg_content) = state.snake_response_cache.get(&params).await {
         counter!("heatmap_cache_hits_total", "cache" => "snake_response").increment(1);
         histogram!("heatmap_http_request_duration_seconds", "status" => "200")
             .record(request_start.elapsed().as_secs_f64());
-        return (StatusCode::OK, build_headers("image/svg+xml"), svg_content).into_response();
+        return (
+            StatusCode::OK,
+            build_headers("image/svg+xml"),
+            (*svg_content).clone(),
+        )
+            .into_response();
     }
 
     counter!("heatmap_cache_misses_total", "cache" => "snake_response").increment(1);
 
     let user_range = UserDateRange {
-        id: id.clone(),
+        id,
         start: start_time,
         end: end_time,
     };
 
-    let day_buckets = if let Some(cached) = state.request_cache.get(&user_range) {
-        counter!("heatmap_cache_hits_total", "cache" => "request").increment(1);
-        cached
-    } else {
-        let spans = match fetch_user_spans(&state.http_client, &user_range).await {
-            Ok(s) => s,
-            Err(err) => {
-                let (status, status_label, error_label) = match err {
-                    FetchUserSpansError::DisabledPublicStats => {
-                        (StatusCode::FORBIDDEN, "403", "disabled_public_stats")
-                    }
-                    FetchUserSpansError::Fetch
-                    | FetchUserSpansError::Parse
-                    | FetchUserSpansError::Api => {
-                        (StatusCode::INTERNAL_SERVER_ERROR, "500", "upstream_failure")
-                    }
-                };
-                counter!("heatmap_http_requests_errors_total", "error" => error_label).increment(1);
-                histogram!("heatmap_http_request_duration_seconds", "status" => status_label)
-                    .record(request_start.elapsed().as_secs_f64());
-                return (status, err.message()).into_response();
-            }
-        };
-
-        let mut day_buckets: DayBuckets = HashMap::new();
-        for span in &spans {
-            process_span_into_buckets(span, &tz, &mut day_buckets);
+    let day_buckets = match get_day_buckets(&state, user_range, tz).await {
+        Ok(buckets) => buckets,
+        Err(err) => {
+            let (status, status_label, error_label) = err.http_meta();
+            counter!("heatmap_http_requests_errors_total", "error" => error_label).increment(1);
+            histogram!("heatmap_http_request_duration_seconds", "status" => status_label)
+                .record(request_start.elapsed().as_secs_f64());
+            return (status, err.message()).into_response();
         }
-        state.request_cache.insert(user_range, day_buckets.clone());
-        day_buckets
     };
 
-    let all_dates = generate_date_range(start_date, end_date);
-    let svg_content =
-        snake::generate_snake_animation_svg(&all_dates, &day_buckets, &ranges, &params);
+    let semaphore = state.render_semaphore.clone();
+    let params_for_build = params.clone();
 
-    state
+    let svg_content = match state
         .snake_response_cache
-        .insert(params, svg_content.clone());
+        .try_get_with(params, async move {
+            let _permit = semaphore
+                .acquire_owned()
+                .await
+                .map_err(|_| "Render queue closed".to_string())?;
+            tokio::task::spawn_blocking(move || {
+                let all_dates = generate_date_range(start_date, end_date);
+                Arc::new(snake::generate_snake_animation_svg(
+                    &all_dates,
+                    &day_buckets,
+                    &ranges,
+                    &params_for_build,
+                ))
+            })
+            .await
+            .map_err(|e| format!("Snake render task failed: {}", e))
+        })
+        .await
+    {
+        Ok(svg) => svg,
+        Err(err) => return internal_error(request_start, "snake_render_error", err.to_string()),
+    };
 
     histogram!("heatmap_http_request_duration_seconds", "status" => "200")
         .record(request_start.elapsed().as_secs_f64());
 
-    (StatusCode::OK, build_headers("image/svg+xml"), svg_content).into_response()
+    (
+        StatusCode::OK,
+        build_headers("image/svg+xml"),
+        (*svg_content).clone(),
+    )
+        .into_response()
 }
 
 /// Health check endpoint.
@@ -977,25 +1211,63 @@ async fn health() -> &'static str {
     "OK"
 }
 
-fn resolve_frontend_url() -> String {
-    match std::env::var(FRONTEND_URL_ENV) {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            match reqwest::Url::parse(trimmed) {
-                Ok(url) if matches!(url.scheme(), "http" | "https") && url.host().is_some() => {
-                    trimmed.trim_end_matches('/').to_string()
-                }
-                _ => {
-                    tracing::warn!(
-                        "Ignoring invalid {} value; using default frontend URL",
-                        FRONTEND_URL_ENV
-                    );
-                    DEFAULT_FRONTEND_URL.to_string()
-                }
-            }
+fn resolve_static_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var(STATIC_DIR_ENV) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
         }
-        Err(_) => DEFAULT_FRONTEND_URL.to_string(),
+        let path = PathBuf::from(trimmed);
+        if path.join("index.html").is_file() {
+            return Some(path);
+        }
+        tracing::warn!(
+            path = %path.display(),
+            "{} does not contain index.html",
+            STATIC_DIR_ENV
+        );
+        return None;
     }
+
+    ["static", "frontend/build"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.join("index.html").is_file())
+}
+
+fn load_index_html(static_dir: &Path) -> Option<CachedIndex> {
+    let index_path = static_dir.join("index.html");
+    match std::fs::read(&index_path) {
+        Ok(bytes) => Some(CachedIndex::from_bytes(Bytes::from(bytes))),
+        Err(err) => {
+            tracing::warn!(path = %index_path.display(), error = %err, "Failed to read index.html");
+            None
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+    tracing::info!("Shutdown signal received");
 }
 
 #[tokio::main]
@@ -1009,14 +1281,14 @@ async fn main() {
     if metrics_enabled {
         let prometheus_builder = metrics_exporter_prometheus::PrometheusBuilder::new();
         if let Err(err) = prometheus_builder
-            .with_http_listener(([0, 0, 0, 0], 9292))
+            .with_http_listener(([127, 0, 0, 1], 9292))
             .install()
         {
             tracing::error!("Failed to install Prometheus exporter: {}", err);
             return;
         }
 
-        tracing::info!("Prometheus metrics available at http://localhost:9292/metrics");
+        tracing::info!("Prometheus metrics available at http://127.0.0.1:9292/metrics");
     }
 
     let http_client = match reqwest::Client::builder()
@@ -1031,16 +1303,38 @@ async fn main() {
         }
     };
 
+    let static_dir = resolve_static_dir();
+    let index_html = static_dir.as_deref().and_then(load_index_html);
+    if let Some(dir) = &static_dir {
+        tracing::info!(dir = %dir.display(), "Serving static frontend");
+    } else {
+        tracing::warn!("No static frontend found; bare / will return 404");
+    }
+
+    let render_permits = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(2, 8);
+
     let state = AppState {
         http_client,
-        frontend_url: resolve_frontend_url(),
+        index_html,
+        render_semaphore: Arc::new(Semaphore::new(render_permits)),
         response_cache: Cache::builder()
             .max_capacity(MAX_RESPONSE_CACHE_ENTRIES)
+            .time_to_live(Duration::from_secs(RESPONSE_CACHE_DURATION_SECONDS))
+            .build(),
+        png_cache: Cache::builder()
+            .max_capacity(MAX_PNG_CACHE_BYTES)
+            .weigher(|_k, v: &Bytes| v.len().min(u32::MAX as usize) as u32)
             .time_to_live(Duration::from_secs(RESPONSE_CACHE_DURATION_SECONDS))
             .build(),
         request_cache: Cache::builder()
             .max_capacity(MAX_REQUEST_CACHE_ENTRIES)
             .time_to_live(Duration::from_secs(REQUEST_CACHE_DURATION_SECONDS))
+            .build(),
+        negative_cache: Cache::builder()
+            .max_capacity(MAX_NEGATIVE_CACHE_ENTRIES)
+            .time_to_live(Duration::from_secs(NEGATIVE_CACHE_DURATION_SECONDS))
             .build(),
         snake_response_cache: Cache::builder()
             .max_capacity(MAX_RESPONSE_CACHE_ENTRIES)
@@ -1054,8 +1348,12 @@ async fn main() {
         .routes(routes!(make_snake_svg))
         .split_for_parts();
 
-    let openapi_json = std::sync::Arc::new(openapi.clone());
-    let app = router
+    let openapi_json = Arc::new(openapi.clone());
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS]);
+
+    let mut app = router
         .merge(Scalar::with_url("/docs", openapi).title("Hackatime Heatmap API"))
         .route(
             "/api-docs/openapi.json",
@@ -1064,15 +1362,31 @@ async fn main() {
                 async move { Json((*openapi_json).clone()) }
             }),
         )
+        .with_state(state);
+
+    if let Some(dir) = static_dir {
+        let index_path = dir.join("index.html");
+        let serve_dir = ServeDir::new(&dir)
+            .precompressed_gzip()
+            .precompressed_br()
+            .fallback(ServeFile::new(&index_path));
+        let static_router = Router::new()
+            .fallback_service(serve_dir)
+            .layer(middleware::from_fn(static_cache_headers));
+        app = app.fallback_service(static_router);
+    }
+
+    let app = app
         .layer(CompressionLayer::new().gzip(true))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             DEFAULT_REQUEST_TIMEOUT,
         ))
-        .layer(NormalizePathLayer::trim_trailing_slash())
         .layer(CatchPanicLayer::new())
-        .layer(CorsLayer::permissive())
-        .with_state(state);
+        .layer(cors);
+
+    // Must wrap the outer Router so trailing slashes are stripped before route matching.
+    let app = NormalizePathLayer::trim_trailing_slash().layer(app);
 
     let listener = match tokio::net::TcpListener::bind("0.0.0.0:8282").await {
         Ok(listener) => listener,
@@ -1082,7 +1396,10 @@ async fn main() {
         }
     };
     tracing::info!("Listening on http://localhost:8282");
-    if let Err(e) = axum::serve(listener, app).await {
+    if let Err(e) = axum::serve(listener, ServiceExt::<Request>::into_make_service(app))
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
         tracing::error!("Server error: {}", e);
     }
 }

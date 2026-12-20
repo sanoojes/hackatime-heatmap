@@ -22,8 +22,9 @@ pub fn validate_id(id: &str) -> Result<&str, &'static str> {
     let valid_chars = id
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    let valid_dots = !matches!(id, "." | "..");
 
-    if valid_len && valid_chars {
+    if valid_len && valid_chars && valid_dots {
         Ok(id)
     } else {
         Err("Invalid id parameter")
@@ -129,10 +130,8 @@ pub fn parse_year_range(
         return Err("Invalid year parameter");
     }
 
-    let jan_1 =
-        NaiveDate::from_ymd_opt(year, 1, 1).ok_or("Invalid year parameter")?;
-    let dec_31 =
-        NaiveDate::from_ymd_opt(year, 12, 31).ok_or("Invalid year parameter")?;
+    let jan_1 = NaiveDate::from_ymd_opt(year, 1, 1).ok_or("Invalid year parameter")?;
+    let dec_31 = NaiveDate::from_ymd_opt(year, 12, 31).ok_or("Invalid year parameter")?;
     Ok((jan_1, dec_31))
 }
 

@@ -137,13 +137,20 @@ pub(crate) fn get_best_tunnel_with_scratch(
     let last = *one.last()?;
     let snake_i = Snake::from_cells(std::array::from_fn(|i| one.get(i).copied().unwrap_or(last)));
 
-    let mut grid_i = scratch.temp_grid.clone();
-    grid_i.data.copy_from_slice(&grid.data);
+    // Swap out temp_grid to reuse its allocation without cloning.
+    let mut grid_i = std::mem::replace(&mut scratch.temp_grid, Grid::new(0, 0));
+    if grid_i.data.len() != grid.data.len() {
+        grid_i = grid.clone();
+    } else {
+        grid_i.data.copy_from_slice(&grid.data);
+    }
     for p in &one {
         grid_i.set_empty_safe(p.x, p.y);
     }
 
-    let two = get_snake_escape_path(&grid_i, outside, snake_i, color, scratch)?;
+    let two_opt = get_snake_escape_path(&grid_i, outside, snake_i, color, scratch);
+    scratch.temp_grid = grid_i;
+    let two = two_opt?;
 
     if !one.is_empty() {
         one.remove(0);

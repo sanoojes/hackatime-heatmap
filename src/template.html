@@ -84,24 +84,5 @@
             {{SVG_CONTENT}}
         </div>
     </div>
-    <script>
-        const params = new URLSearchParams(window.location.search);
-        const currentTheme = params.get('theme') || 'auto';
-        const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-
-        let preferredTheme;
-        if (currentTheme === 'auto') {
-            preferredTheme = prefersDark ? 'dark' : 'light';
-        } else if (currentTheme === 'catppuccin') {
-            preferredTheme = prefersDark ? 'catppuccin_dark' : 'catppuccin_light';
-        } else {
-            preferredTheme = currentTheme;
-        }
-
-        if (currentTheme !== preferredTheme) {
-            params.set('theme', preferredTheme);
-            window.location.search = params.toString();
-        }
-    </script>
 </body>
 </html>

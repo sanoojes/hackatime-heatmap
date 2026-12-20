@@ -36,9 +36,29 @@ pub fn create_timezone_date(
     minute: u32,
     second: u32,
 ) -> Result<DateTime<Tz>, String> {
-    tz.with_ymd_and_hms(date.year(), date.month(), date.day(), hour, minute, second)
+    if let Some(dt) = tz
+        .with_ymd_and_hms(date.year(), date.month(), date.day(), hour, minute, second)
         .earliest()
-        .ok_or_else(|| "Invalid date/time".to_string())
+    {
+        return Ok(dt);
+    }
+
+    // Handle DST gaps (e.g., skipped midnight on spring-forward days).
+    let naive = date
+        .and_hms_opt(hour, minute, second)
+        .ok_or_else(|| "Invalid date/time".to_string())?;
+    let step = if hour < 12 { 1 } else { -1 };
+    for minutes in 1..=240 {
+        let candidate = naive + Duration::minutes(minutes * step);
+        if candidate.date() != *date {
+            break;
+        }
+        if let Some(dt) = tz.from_local_datetime(&candidate).earliest() {
+            return Ok(dt);
+        }
+    }
+
+    Err("Invalid date/time".to_string())
 }
 
 #[inline(always)]
@@ -137,12 +157,9 @@ fn split_span_across_days(
         && days_processed < MAX_SPAN_SPLIT_DAYS
     {
         days_processed += 1;
-        let next_midnight = match tz
-            .with_ymd_and_hms(current.year(), current.month(), current.day(), 23, 59, 59)
-            .earliest()
-        {
-            Some(dt) => dt,
-            None => {
+        let next_midnight = match create_timezone_date(tz, &current.date_naive(), 23, 59, 59) {
+            Ok(dt) => dt,
+            Err(_) => {
                 tracing::warn!("Unable to resolve local day end");
                 break;
             }

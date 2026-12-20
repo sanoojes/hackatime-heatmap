@@ -62,7 +62,7 @@ fn write_snake_part_keyframes(
         let p = first.cells[part_idx];
         let _ = write!(
             svg,
-            "0.00%{{transform:translate({:.1}px,{:.1}px)}}",
+            "0.000%{{transform:translate({:.1}px,{:.1}px)}}",
             p.x as f32 * size_cell,
             p.y as f32 * size_cell,
         );
@@ -78,7 +78,7 @@ fn write_snake_part_keyframes(
                 let pct = (step as f64 / total_steps as f64) * 100.0;
                 let _ = write!(
                     svg,
-                    "{pct:.2}%{{transform:translate({:.1}px,{:.1}px)}}",
+                    "{pct:.3}%{{transform:translate({:.1}px,{:.1}px)}}",
                     curr.x as f32 * size_cell,
                     curr.y as f32 * size_cell,
                 );
@@ -93,7 +93,7 @@ fn write_snake_part_keyframes(
         let pct = ((chain.len() - 1) as f64 / total_steps as f64) * 100.0;
         let _ = write!(
             svg,
-            "{pct:.2}%{{transform:translate({:.1}px,{:.1}px)}}",
+            "{pct:.3}%{{transform:translate({:.1}px,{:.1}px)}}",
             p.x as f32 * size_cell,
             p.y as f32 * size_cell,
         );
@@ -110,7 +110,7 @@ pub fn create_snake_svg(
     options: &DrawOptions,
 ) -> String {
     let size_cell = options.size_cell.max(1.0);
-    let size_dot = options.size_dot.clamp(0.5, size_cell * 2.0);
+    let size_dot = options.size_dot.clamp(0.5, size_cell);
     let step_duration_ms = options.step_duration_ms.max(1);
     let color_snake = sanitize_css_color(&options.color_snake);
 
@@ -211,14 +211,21 @@ pub fn create_snake_svg(
         let rect_x = cell.x as f32 * size_cell + dot_margin;
         let rect_y = cell.y as f32 * size_cell + dot_margin;
         if let Some(t) = cell.t {
-            let t_before = ((t - 0.0001) * 100.0).clamp(0.0, 99.99);
-            let t_after = ((t + 0.0001) * 100.0).clamp(t_before + 0.01, 100.0);
+            let t_before = ((t - 0.0001) * 100.0).clamp(0.0, 99.998);
+            let t_after = ((t + 0.0001) * 100.0).clamp(t_before + 0.001, 100.0);
             let c = cell.color;
 
-            let _ = write!(
-                svg,
-                "@keyframes c{eaten_idx}{{0%,{t_before:.2}%{{fill:var(--c{c})}}{t_after:.2}%,100%{{fill:var(--ce)}}}}.c.c{eaten_idx}{{fill:var(--c{c});animation-name:c{eaten_idx}}}"
-            );
+            if t_after >= 100.0 {
+                let _ = write!(
+                    svg,
+                    "@keyframes c{eaten_idx}{{0%,{t_before:.3}%{{fill:var(--c{c})}}100%{{fill:var(--ce)}}}}.c.c{eaten_idx}{{fill:var(--c{c});animation-name:c{eaten_idx}}}"
+                );
+            } else {
+                let _ = write!(
+                    svg,
+                    "@keyframes c{eaten_idx}{{0%,{t_before:.3}%{{fill:var(--c{c})}}{t_after:.3}%,100%{{fill:var(--ce)}}}}.c.c{eaten_idx}{{fill:var(--c{c});animation-name:c{eaten_idx}}}"
+                );
+            }
             let _ = write!(
                 grid_rects,
                 r#"<rect class="c c{eaten_idx}" x="{rect_x:.1}" y="{rect_y:.1}" rx="{:.1}" ry="{:.1}"/>"#,
@@ -297,11 +304,11 @@ pub fn create_snake_svg(
             for (i, &(_, t)) in ts.iter().enumerate() {
                 let s_before = (i as f32) / len_f;
                 let s_after = (i as f32 + 1.0) / len_f;
-                let t_before = ((t - 0.0001) * 100.0).clamp(0.0, 99.99);
-                let t_after = ((t + 0.0001) * 100.0).clamp(t_before + 0.01, 100.0);
+                let t_before = ((t - 0.0001) * 100.0).clamp(0.0, 99.998);
+                let t_after = ((t + 0.0001) * 100.0).clamp(t_before + 0.001, 100.0);
                 let _ = write!(
                     svg,
-                    "{t_before:.2}%{{transform:scale({s_before:.3},1)}}{t_after:.2}%{{transform:scale({s_after:.3},1)}}"
+                    "{t_before:.3}%{{transform:scale({s_before:.3},1)}}{t_after:.3}%{{transform:scale({s_after:.3},1)}}"
                 );
             }
             svg.push_str("100%{transform:scale(1,1)}}");

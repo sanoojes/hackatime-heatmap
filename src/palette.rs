@@ -6,28 +6,36 @@ pub struct Palette {
     text_color: Color,
 }
 
+#[must_use]
+pub fn level_index(value: u32, max: u32, ranges: &[u32]) -> usize {
+    if value < 60 || max == 0 {
+        return 0;
+    }
+
+    let [r4, r3, r2, ..] = ranges else {
+        return 1;
+    };
+
+    let scaled = u64::from(value) * 100;
+    let max = u64::from(max);
+    if scaled >= u64::from(*r4) * max {
+        4
+    } else if scaled >= u64::from(*r3) * max {
+        3
+    } else if scaled >= u64::from(*r2) * max {
+        2
+    } else {
+        1
+    }
+}
+
 impl Palette {
     fn get_color(&self, level: usize) -> Color {
         self.colors[level]
     }
 
     pub fn calculate_color(&self, value: u32, max: u32, ranges: &[u32]) -> Color {
-        if value < 60 || max == 0 || ranges.len() < 3 {
-            return self.get_color(0);
-        }
-
-        let scaled = u64::from(value) * 100;
-        let max = u64::from(max);
-        let level = if scaled >= u64::from(ranges[0]) * max {
-            4
-        } else if scaled >= u64::from(ranges[1]) * max {
-            3
-        } else if scaled >= u64::from(ranges[2]) * max {
-            2
-        } else {
-            1
-        };
-        self.get_color(level)
+        self.get_color(level_index(value, max, ranges))
     }
 
     pub fn text_color(&self) -> Color {
@@ -44,6 +52,20 @@ pub fn get_palette<'a>(palletes: &'a [Palette], name: &str) -> &'a Palette {
         .iter()
         .find(|p| p.name == name)
         .unwrap_or(&PALETTES[0]) // default to dark
+}
+
+pub fn resolve_theme_palettes(theme: &str) -> (&'static Palette, Option<&'static Palette>) {
+    match theme {
+        "auto" => (
+            get_palette(PALETTES, "light"),
+            Some(get_palette(PALETTES, "dark")),
+        ),
+        "catppuccin" => (
+            get_palette(PALETTES, "catppuccin_light"),
+            Some(get_palette(PALETTES, "catppuccin_dark")),
+        ),
+        _ => (get_palette(PALETTES, theme), None),
+    }
 }
 
 pub const PALETTES: &[Palette] = &[
