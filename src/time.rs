@@ -126,12 +126,21 @@ pub fn process_span_into_buckets(
     let end_local = end_dt_utc.with_timezone(tz);
     let start_date = start_local.date_naive();
     let end_date = end_local.date_naive();
+    let max_duration = end_dt_utc
+        .signed_duration_since(start_dt_utc)
+        .num_seconds()
+        .saturating_add(1)
+        .max(0) as f64;
+    let duration = span.duration.min(max_duration);
+    if duration <= 0.0 {
+        return;
+    }
 
     if start_date == end_date {
-        let seconds = span.duration.round().clamp(0.0, f64::from(u32::MAX)) as u32;
+        let seconds = duration.round().clamp(0.0, f64::from(u32::MAX)) as u32;
         add_seconds(day_buckets, start_date, seconds);
     } else {
-        split_span_across_days(span.duration, &start_local, &end_local, tz, day_buckets);
+        split_span_across_days(duration, &start_local, &end_local, tz, day_buckets);
     }
 }
 

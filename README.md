@@ -44,6 +44,16 @@ Or the simple version:
 
 ## Configuration
 
+When building the static frontend separately from the backend, set
+`VITE_API_ORIGIN` to the backend's public origin. Without it, browser requests
+use the current origin in production and `http://localhost:8282` in development.
+
+Heatmap and snake rendering requests are limited to 60 requests per minute per
+client IP per backend instance. If the service runs behind a reverse proxy, set
+`TRUST_PROXY_HEADERS=true` only when that proxy sets `X-Forwarded-For` with the
+client address as the final entry. The backend ignores forwarded headers by
+default.
+
 All the parameters that can be adjusted are:
 
 - [Id](#id)
@@ -55,6 +65,7 @@ All the parameters that can be adjusted are:
 - [Ranges](#ranges)
 - [Year](#year)
 - [Show Labels](#show-labels)
+- Image Format (`svg` or `png`, heatmaps only)
 - [Standalone](#standalone)
 
 Some examples:

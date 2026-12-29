@@ -51,7 +51,7 @@ impl Default for SnakeParams {
     fn default() -> Self {
         Self {
             id: None,
-            timezone: "Europe/London".to_string(),
+            timezone: "UTC".to_string(),
             theme: "dark".to_string(),
             ranges: "70,30,10".to_string(),
             cell_size: None,

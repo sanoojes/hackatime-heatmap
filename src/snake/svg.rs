@@ -31,18 +31,15 @@ struct LivingCell {
     t: Option<f64>,
 }
 
-// Restricts CSS color values to hex or named colors to prevent style/SVG injection.
+// Restricts CSS colors to hex to prevent style/SVG injection and reject unknown names.
 #[must_use]
 pub(crate) fn validate_css_color(color: &str) -> Option<&str> {
     let trimmed = color.trim();
     let valid_hex = trimmed.strip_prefix('#').is_some_and(|hex| {
         matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
     });
-    let valid_name = !trimmed.is_empty()
-        && trimmed.len() <= 32
-        && trimmed.bytes().all(|b| b.is_ascii_alphabetic());
 
-    (valid_hex || valid_name).then_some(trimmed)
+    valid_hex.then_some(trimmed)
 }
 
 #[must_use]

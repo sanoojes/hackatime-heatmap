@@ -6,8 +6,6 @@ use crate::time::human_time;
 
 const SVG_CSP: HeaderValue =
     HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'");
-const HTML_CSP: HeaderValue =
-    HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'");
 const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
     HeaderName::from_static("cross-origin-resource-policy");
 
@@ -17,6 +15,7 @@ pub fn build_headers(content_type: &str) -> HeaderMap {
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     headers.insert(header::CONTENT_TYPE, content_type_value);
     headers.insert(header::CACHE_CONTROL, CACHE_HEADER);
+    headers.insert(header::VARY, HeaderValue::from_static("User-Agent"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -32,8 +31,6 @@ pub fn build_headers(content_type: &str) -> HeaderMap {
 
     if content_type == "image/svg+xml" {
         headers.insert(header::CONTENT_SECURITY_POLICY, SVG_CSP);
-    } else if content_type == "text/html" {
-        headers.insert(header::CONTENT_SECURITY_POLICY, HTML_CSP);
     }
 
     headers
