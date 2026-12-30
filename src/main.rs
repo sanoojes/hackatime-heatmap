@@ -36,6 +36,7 @@ use tower_http::timeout::TimeoutLayer;
 use metrics::{counter, histogram};
 
 use serde::Deserialize;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
@@ -48,7 +49,7 @@ use svg::node::element::{Group, Rectangle, Style, Text, Title};
 use moka::future::Cache;
 
 use crate::palette::{Color, Palette, level_index, resolve_theme_palettes};
-use crate::time::{create_timezone_date, generate_date_range, process_span_into_buckets};
+use crate::time::{DayBucketIndex, create_timezone_date, generate_date_range};
 use crate::utils::{build_headers, format_cell_label, format_color, validate_ranges};
 use crate::validation::{
     resolve_date_range, validate_heatmap_cell_size, validate_id, validate_padding,
@@ -274,12 +275,132 @@ struct ResolvedRequest {
     year_param: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
-struct RequestData {
-    #[serde(default)]
-    spans: Vec<Span>,
-    #[serde(default)]
-    error: String,
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum RequestDataField {
+    Spans,
+    Error,
+    #[serde(other)]
+    Other,
+}
+
+struct SpansSeed<'a>(&'a mut DayBucketIndex);
+
+impl<'de> DeserializeSeed<'de> for SpansSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SpansVisitor<'a>(&'a mut DayBucketIndex);
+
+        impl<'de> Visitor<'de> for SpansVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a sequence of spans")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while let Some(span) = seq.next_element::<Span>()? {
+                    self.0.process_span(&span);
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_seq(SpansVisitor(self.0))
+    }
+}
+
+struct RequestDataSeed<'a>(&'a mut DayBucketIndex);
+
+impl<'de> DeserializeSeed<'de> for RequestDataSeed<'_> {
+    type Value = String;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequestDataVisitor<'a>(&'a mut DayBucketIndex);
+
+        impl<'de> Visitor<'de> for RequestDataVisitor<'_> {
+            type Value = String;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a request data object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut error: Option<String> = None;
+                let mut seen_spans = false;
+                while let Some(key) = map.next_key::<RequestDataField>()? {
+                    match key {
+                        RequestDataField::Spans => {
+                            if seen_spans {
+                                return Err(serde::de::Error::duplicate_field("spans"));
+                            }
+                            seen_spans = true;
+                            map.next_value_seed(SpansSeed(self.0))?;
+                        }
+                        RequestDataField::Error => {
+                            if error.is_some() {
+                                return Err(serde::de::Error::duplicate_field("error"));
+                            }
+                            error = Some(map.next_value()?);
+                        }
+                        RequestDataField::Other => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(error.unwrap_or_default())
+            }
+        }
+
+        deserializer.deserialize_map(RequestDataVisitor(self.0))
+    }
+}
+
+fn parse_spans_into_buckets(
+    body: &[u8],
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    tz: Tz,
+) -> Result<DayBuckets, FetchUserSpansError> {
+    let mut index =
+        DayBucketIndex::new(start_date, end_date, tz).map_err(|_| FetchUserSpansError::Parse)?;
+    let error = {
+        let mut de = serde_json::Deserializer::from_slice(body);
+        let error = RequestDataSeed(&mut index)
+            .deserialize(&mut de)
+            .map_err(|err| {
+                tracing::error!("Error parsing JSON: {:?}", err);
+                FetchUserSpansError::Parse
+            })?;
+        de.end().map_err(|err| {
+            tracing::error!("Error parsing trailing JSON: {:?}", err);
+            FetchUserSpansError::Parse
+        })?;
+        error
+    };
+
+    if error.eq_ignore_ascii_case("user has disabled public stats") {
+        return Err(FetchUserSpansError::DisabledPublicStats);
+    }
+    if !error.is_empty() {
+        tracing::error!(error = ?error, "Upstream API error");
+        return Err(FetchUserSpansError::Api);
+    }
+
+    Ok(index.into_day_buckets())
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -621,7 +742,7 @@ fn resolve_common_params(
 async fn fetch_user_spans(
     client: &reqwest::Client,
     user_range: &UserDateRange,
-) -> Result<Vec<Span>, FetchUserSpansError> {
+) -> Result<DayBuckets, FetchUserSpansError> {
     counter!("heatmap_cache_misses_total", "cache" => "request").increment(1);
 
     let fetch_start = Instant::now();
@@ -689,35 +810,42 @@ async fn fetch_user_spans(
         body.extend_from_slice(&chunk);
     }
 
-    let json_resp: RequestData = serde_json::from_slice(&body).map_err(|err| {
-        tracing::error!("Error parsing JSON: {:?}", err);
+    let start_date = user_range.start.date_naive();
+    let end_date = user_range.end.date_naive();
+    let tz = user_range.tz;
+    let day_buckets = tokio::task::spawn_blocking(move || {
+        parse_spans_into_buckets(&body, start_date, end_date, tz)
+    })
+    .await
+    .map_err(|err| {
+        tracing::error!("JSON parse task failed: {:?}", err);
         counter!("heatmap_upstream_errors_total", "type" => "parse").increment(1);
         FetchUserSpansError::Parse
+    })?
+    .inspect_err(|&err| match err {
+        FetchUserSpansError::DisabledPublicStats => {
+            tracing::warn!(id = %user_range.id, "User has disabled public stats");
+            counter!("heatmap_upstream_errors_total", "type" => "privacy").increment(1);
+        }
+        FetchUserSpansError::Api => {
+            counter!("heatmap_upstream_errors_total", "type" => "api").increment(1);
+        }
+        FetchUserSpansError::Parse => {
+            counter!("heatmap_upstream_errors_total", "type" => "parse").increment(1);
+        }
+        FetchUserSpansError::Fetch => {
+            counter!("heatmap_upstream_errors_total", "type" => "fetch").increment(1);
+        }
     })?;
-
-    if json_resp
-        .error
-        .eq_ignore_ascii_case("user has disabled public stats")
-    {
-        tracing::warn!(id = %user_range.id, "User has disabled public stats");
-        counter!("heatmap_upstream_errors_total", "type" => "privacy").increment(1);
-        return Err(FetchUserSpansError::DisabledPublicStats);
-    }
-    if !json_resp.error.is_empty() {
-        tracing::error!(error = ?json_resp.error, "Upstream API error");
-        counter!("heatmap_upstream_errors_total", "type" => "api").increment(1);
-        return Err(FetchUserSpansError::Api);
-    }
 
     histogram!("heatmap_upstream_request_duration_seconds")
         .record(fetch_start.elapsed().as_secs_f64());
-    Ok(json_resp.spans)
+    Ok(day_buckets)
 }
 
 async fn get_day_buckets(
     state: &AppState,
     user_range: UserDateRange,
-    tz: Tz,
 ) -> Result<Arc<DayBuckets>, FetchUserSpansError> {
     if let Some(err) = state.negative_cache.get(&user_range).await {
         counter!("heatmap_cache_hits_total", "cache" => "negative").increment(1);
@@ -740,18 +868,13 @@ async fn get_day_buckets(
                 .acquire_owned()
                 .await
                 .map_err(|_| FetchUserSpansError::Fetch)?;
-            let spans = match fetch_user_spans(&client, &range_for_fetch).await {
-                Ok(spans) => spans,
+            let day_buckets = match fetch_user_spans(&client, &range_for_fetch).await {
+                Ok(day_buckets) => day_buckets,
                 Err(err) => {
                     negative_cache.insert(range_for_fetch, err).await;
                     return Err(err);
                 }
             };
-
-            let mut day_buckets: DayBuckets = HashMap::new();
-            for span in &spans {
-                process_span_into_buckets(span, &tz, &mut day_buckets);
-            }
             Ok(Arc::new(day_buckets))
         })
         .await
@@ -1176,7 +1299,6 @@ async fn make_heatmap_svg(
         let state_for_build = state.clone();
         let params_for_build = params.clone();
         let ranges = common.ranges;
-        let tz = common.tz;
         let (start_date, end_date) = (common.start_date, common.end_date);
 
         // Single-flight: concurrent requests for the same uncached heatmap share one
@@ -1185,7 +1307,7 @@ async fn make_heatmap_svg(
             .response_cache
             .try_get_with(params.clone(), async move {
                 counter!("heatmap_cache_misses_total", "cache" => "response").increment(1);
-                let day_buckets = get_day_buckets(&state_for_build, user_range, tz)
+                let day_buckets = get_day_buckets(&state_for_build, user_range)
                     .await
                     .map_err(RenderError::Upstream)?;
                 let _permit = state_for_build
@@ -1329,7 +1451,6 @@ async fn make_snake_svg(
     let state_for_build = state.clone();
     let params_for_build = params.clone();
     let ranges = common.ranges;
-    let tz = common.tz;
     let (start_date, end_date) = (common.start_date, common.end_date);
 
     // Single-flight: concurrent requests for the same uncached snake SVG share one
@@ -1338,7 +1459,7 @@ async fn make_snake_svg(
         .snake_response_cache
         .try_get_with(params, async move {
             counter!("heatmap_cache_misses_total", "cache" => "snake_response").increment(1);
-            let day_buckets = get_day_buckets(&state_for_build, user_range, tz)
+            let day_buckets = get_day_buckets(&state_for_build, user_range)
                 .await
                 .map_err(RenderError::Upstream)?;
             let _permit = state_for_build
@@ -1702,5 +1823,62 @@ mod tests {
         assert!(validate_ranges("101,30,10").is_err());
         assert!(validate_ranges("70,30,0").is_err());
         assert!(validate_ranges("70,30").is_err());
+        assert!(validate_ranges("70,30,10,5").is_err());
+        assert_eq!(
+            validate_ranges("101,30,10,5").unwrap_err(),
+            "Invalid ranges parameter, must be three comma-separated integers"
+        );
+    }
+
+    #[test]
+    fn parse_spans_into_buckets_streams_and_handles_errors() {
+        let tz: Tz = "UTC".parse().unwrap();
+        let start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
+        let s_ts =
+            create_timezone_date(&tz, &NaiveDate::from_ymd_opt(2025, 5, 1).unwrap(), 10, 0, 0)
+                .unwrap()
+                .timestamp() as f64;
+
+        let ok_json = format!(
+            r#"{{"extra":[1,2,3],"spans":[{{"start_time":{s_ts},"end_time":{},"duration":1200,"project":"x"}}],"error":""}}"#,
+            s_ts + 3600.0
+        );
+        let buckets = parse_spans_into_buckets(ok_json.as_bytes(), start, end, tz).unwrap();
+        assert_eq!(
+            buckets.get(&NaiveDate::from_ymd_opt(2025, 5, 1).unwrap()),
+            Some(&1200)
+        );
+
+        // Privacy error (case-insensitive)
+        let priv_json = br#"{"spans":[],"error":"User Has Disabled Public Stats"}"#;
+        assert_eq!(
+            parse_spans_into_buckets(priv_json, start, end, tz),
+            Err(FetchUserSpansError::DisabledPublicStats)
+        );
+
+        // Generic API error
+        let api_json = br#"{"error":"rate limited"}"#;
+        assert_eq!(
+            parse_spans_into_buckets(api_json, start, end, tz),
+            Err(FetchUserSpansError::Api)
+        );
+
+        // Empty object (default empty spans and error)
+        assert!(
+            parse_spans_into_buckets(br#"{}"#, start, end, tz)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Malformed JSON and trailing garbage
+        assert_eq!(
+            parse_spans_into_buckets(br#"{"spans": ["#, start, end, tz),
+            Err(FetchUserSpansError::Parse)
+        );
+        assert_eq!(
+            parse_spans_into_buckets(br#"{} trailing"#, start, end, tz),
+            Err(FetchUserSpansError::Parse)
+        );
     }
 }
