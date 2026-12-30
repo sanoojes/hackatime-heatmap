@@ -1,5 +1,9 @@
 <script lang="ts">
 	import { Button, type ButtonProps } from '#lib/components/ui/button/index.js';
+	import { cn } from '#lib/utils.js';
+	import IconAlertTriangle from '@tabler/icons-svelte/icons/alert-triangle';
+	import IconCheck from '@tabler/icons-svelte/icons/check';
+	import IconCopy from '@tabler/icons-svelte/icons/copy';
 
 	interface Props {
 		text: string;
@@ -10,6 +14,7 @@
 		variant?: ButtonProps['variant'];
 		size?: ButtonProps['size'];
 		disabled?: boolean;
+		showIcon?: boolean;
 		class?: string;
 	}
 
@@ -17,11 +22,12 @@
 		text,
 		label = 'Copy',
 		copiedLabel = 'Copied',
-		failedLabel = 'Copy failed',
+		failedLabel = 'Retry',
 		ariaLabel,
 		variant = 'outline',
 		size = 'default',
 		disabled = false,
+		showIcon = true,
 		class: className
 	}: Props = $props();
 
@@ -55,10 +61,23 @@
 	{variant}
 	{size}
 	{disabled}
-	class={className}
+	class={cn(
+		state === 'copied' && 'border-primary/40 text-primary hover:text-primary',
+		state === 'failed' && 'border-destructive/40 text-destructive hover:text-destructive',
+		className
+	)}
 	onclick={handleCopy}
 	aria-label={ariaLabel}
 >
+	{#if showIcon}
+		{#if state === 'copied'}
+			<IconCheck data-icon="inline-start" />
+		{:else if state === 'failed'}
+			<IconAlertTriangle data-icon="inline-start" />
+		{:else}
+			<IconCopy data-icon="inline-start" />
+		{/if}
+	{/if}
 	{currentLabel}
 </Button>
 <span class="sr-only" aria-live="polite">

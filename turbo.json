@@ -1,0 +1,52 @@
+{
+	"$schema": "https://turborepo.dev/schema.json",
+	"ui": "tui",
+	"tasks": {
+		"dev": {
+			"cache": false,
+			"persistent": true,
+			"with": ["//#dev:api"]
+		},
+		"//#dev:api": {
+			"cache": false,
+			"persistent": true,
+			"passThroughEnv": ["PORT", "RUST_LOG", "METRICS", "STATIC_DIR"]
+		},
+		"build": {
+			"dependsOn": ["^build"],
+			"inputs": ["$TURBO_DEFAULT$", ".env*"],
+			"outputs": ["build/**", ".svelte-kit/**"],
+			"env": ["VITE_API_ORIGIN"]
+		},
+		"//#build:api": {
+			"cache": false,
+			"inputs": ["src/**/*.rs", "Cargo.toml", "Cargo.lock", "build.rs"]
+		},
+		"lint": {
+			"dependsOn": ["^lint"]
+		},
+		"//#lint:root": {
+			"inputs": ["package.json", ".oxlintrc.json", "frontend/**/*.{ts,js,svelte}"]
+		},
+		"//#lint:api": {
+			"inputs": ["src/**/*.rs", "Cargo.toml", "Cargo.lock", "build.rs"],
+			"passThroughEnv": ["CARGO_NET_OFFLINE"]
+		},
+		"//#format:check:root": {
+			"inputs": [
+				"package.json",
+				"turbo.json",
+				".oxlintrc.json",
+				".oxfmtrc.json",
+				"frontend/**/*.{ts,js,svelte,css,html,json}"
+			]
+		},
+		"//#format:check:api": {
+			"inputs": ["src/**/*.rs", "Cargo.toml", "build.rs"]
+		},
+		"//#test:api": {
+			"inputs": ["src/**/*.rs", "Cargo.toml", "Cargo.lock", "build.rs"],
+			"passThroughEnv": ["CARGO_NET_OFFLINE"]
+		}
+	}
+}

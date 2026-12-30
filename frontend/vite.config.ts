@@ -6,8 +6,13 @@ import { defineConfig, loadEnv } from 'vite';
 export default defineConfig(({ mode }) => {
 	const env = loadEnv(mode, '.', '');
 	const apiHost = env.VITE_API_ORIGIN
-		? (new URL(env.VITE_API_ORIGIN).host as `${string}.${string}` | `localhost:${number}` | 'localhost')
-		: null;
+		? (new URL(env.VITE_API_ORIGIN).host as
+				| `${string}.${string}`
+				| `localhost:${number}`
+				| 'localhost')
+		: mode === 'development'
+			? ('localhost:8282' as const)
+			: null;
 
 	return {
 		plugins: [

@@ -44,10 +44,8 @@ impl Ord for TunnelPriority {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
             (false, true) => Ordering::Less,
-            (false, false) => {
-                (u64::from(self.less) * u64::from(other.color))
-                    .cmp(&(u64::from(other.less) * u64::from(self.color)))
-            }
+            (false, false) => (u64::from(self.less) * u64::from(other.color))
+                .cmp(&(u64::from(other.less) * u64::from(self.color))),
         }
     }
 }

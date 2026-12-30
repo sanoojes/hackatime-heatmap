@@ -18,23 +18,27 @@
 	import * as v from 'valibot';
 
 	import ActivityPreview from '#lib/components/ActivityPreview.svelte';
-	import CodeSnippet from '#lib/components/CodeSnippet.svelte';
+	import CodeSnippet, { type SnippetTab } from '#lib/components/CodeSnippet.svelte';
 	import CopyButton from '#lib/components/CopyButton.svelte';
+	import PaletteSwatches from '#lib/components/PaletteSwatches.svelte';
 	import ValidationErrorList from '#lib/components/ValidationErrorList.svelte';
-	import * as Card from '#lib/components/ui/card/index.js';
 	import * as Field from '#lib/components/ui/field/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as ToggleGroup from '#lib/components/ui/toggle-group/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
-	import { Separator } from '#lib/components/ui/separator/index.js';
-	import IconMoon from '@tabler/icons-svelte/icons/moon';
-	import IconRefresh from '@tabler/icons-svelte/icons/refresh';
-	import IconSun from '@tabler/icons-svelte/icons/sun';
-	import { API_ORIGIN, AUTHOR_NAME, AUTHOR_URL, ORIGINAL_REPO_URL, SITE_NAME } from '#lib/config.js';
+	import {
+		API_ORIGIN,
+		AUTHOR_NAME,
+		AUTHOR_URL,
+		ORIGINAL_REPO_URL,
+		SITE_NAME
+	} from '#lib/config.js';
+	import { ADAPTIVE_PALETTE_VISUALS, FIXED_PALETTE_VISUALS } from '#lib/palettes.js';
 	import {
 		BUILDER_FIELD_META,
+		DEFAULT_SAMPLE_ID,
 		FIXED_THEMES,
 		HeatmapSettingsSchema,
 		RangesObjectSchema,
@@ -49,14 +53,22 @@
 		type ThemeMode,
 		type YearMode
 	} from '#lib/schemas/heatmap-settings.js';
+	import IconAdjustmentsHorizontal from '@tabler/icons-svelte/icons/adjustments-horizontal';
+	import IconChartBar from '@tabler/icons-svelte/icons/chart-bar';
+	import IconChevronDown from '@tabler/icons-svelte/icons/chevron-down';
+	import IconExternalLink from '@tabler/icons-svelte/icons/external-link';
+	import IconMoon from '@tabler/icons-svelte/icons/moon';
+	import IconRefresh from '@tabler/icons-svelte/icons/refresh';
+	import IconRotateClockwise from '@tabler/icons-svelte/icons/rotate-clockwise';
+	import IconSun from '@tabler/icons-svelte/icons/sun';
 
 	type PageTheme = 'light' | 'dark';
 	type PreviewStatus = 'invalid' | 'debouncing' | 'loading' | 'ready' | 'error';
 	type PreviewSlot =
-		| { status: 'idle'; url: '' }
-		| { status: 'loading'; url: string; revision: number }
-		| { status: 'ready'; url: string }
-		| { status: 'error'; url: string };
+		| { status: 'idle'; url: ''; lastUrl: string }
+		| { status: 'loading'; url: string; lastUrl: string; revision: number }
+		| { status: 'ready'; url: string; lastUrl: string }
+		| { status: 'error'; url: string; lastUrl: string };
 	type SelectOption = { value: string; label: string };
 	type InputOptions = {
 		type?: HTMLInputTypeAttribute;
@@ -68,6 +80,7 @@
 		autocomplete?: 'off';
 		spellcheck?: boolean;
 		class?: string;
+		inputClass?: string;
 	};
 	type ResettableField =
 		| 'customYear'
@@ -84,8 +97,8 @@
 		{ value: 'custom', label: 'Choose a year' }
 	];
 	const THEME_OPTIONS: SelectOption[] = [
-		{ value: 'adaptive', label: 'Follow viewer theme' },
-		{ value: 'fixed', label: 'Use one theme' }
+		{ value: 'adaptive', label: 'Auto (viewer theme)' },
+		{ value: 'fixed', label: 'Fixed theme' }
 	];
 	const OUTPUT_FORMAT_OPTIONS: SelectOption[] = [
 		{ value: 'svg', label: 'SVG' },
@@ -101,6 +114,19 @@
 		{ value: 'catppuccin_dark', label: 'Catppuccin Mocha' },
 		{ value: 'catppuccin_light', label: 'Catppuccin Latte' }
 	];
+
+	const ADVANCED_ERROR_KEYS = new Set([
+		'timezone',
+		'cellSize',
+		'padding',
+		'rounding',
+		'dotSize',
+		'speed',
+		'snakeColor',
+		'ranges.low',
+		'ranges.mid',
+		'ranges.high'
+	]);
 
 	const SEO_TITLE = `${SITE_NAME} Builder · Activity Graphs & Snake Animations`;
 	const SEO_DESCRIPTION =
@@ -163,11 +189,14 @@
 		? { high: rangeParts[0] ?? '', mid: rangeParts[1] ?? '', low: rangeParts[2] ?? '' }
 		: schemaDefaults.ranges;
 
+	const hasExplicitId = initialParams.has('id');
+	const initialId = hasExplicitId ? (initialParams.get('id')?.trim() ?? '') : DEFAULT_SAMPLE_ID;
+
 	const initialInput: HeatmapSettingsInput = {
 		...schemaDefaults,
 		graphType: initialGraphType,
 		format: initialParams.get('format') === 'png' ? 'png' : schemaDefaults.format,
-		id: paramOrDefault(initialParams.get('id'), schemaDefaults.id),
+		id: initialId,
 		yearMode: initialYearMode,
 		customYear: initialYearMode === 'custom' ? initialYear : schemaDefaults.customYear,
 		themeMode: initialFixedTheme ? 'fixed' : schemaDefaults.themeMode,
@@ -198,15 +227,34 @@
 	let previewThemeOverride = $state<PageTheme | null>(null);
 	let previewTheme = $derived<PageTheme>(previewThemeOverride ?? pageTheme);
 
+	// Auto-expand Advanced if the incoming URL sets non-default advanced values.
+	const hasInitialAdvancedOverrides = Boolean(
+		initialParams.get('timezone') ||
+		initialParams.get('cell_size') ||
+		initialParams.get('padding') ||
+		initialParams.get('rounding') ||
+		initialParams.get('format') ||
+		initialParams.get('labels') ||
+		initialParams.get('dot_size') ||
+		initialParams.get('speed') ||
+		initialParams.get('snake_color') ||
+		initialParams.get('ranges')
+	);
+	let advancedOpen = $state(hasInitialAdvancedOverrides);
+	let activeSnippetTab = $state('html');
+
 	let values = $derived(getInput(settingsForm));
-	let isDefault = $derived(matchesDefaults(values, schemaDefaults));
+	let isDefault = $derived(matchesDefaults(values, { ...schemaDefaults, id: DEFAULT_SAMPLE_ID }));
 	let parsedSettings = $derived(v.safeParse(HeatmapSettingsSchema, values));
 	let validSettings = $derived(parsedSettings.success ? parsedSettings.output : null);
 	let formErrors = $derived(
 		parsedSettings.success ? [] : extractValidationErrors(parsedSettings.issues, BUILDER_FIELD_META)
 	);
+	let advancedErrorCount = $derived(
+		formErrors.filter((error) => ADVANCED_ERROR_KEYS.has(error.key)).length
+	);
 
-	let preview = $state.raw<PreviewSlot>({ status: 'idle', url: '' });
+	let preview = $state.raw<PreviewSlot>({ status: 'idle', url: '', lastUrl: '' });
 
 	// Non-reactive bookkeeping variables.
 	const loadedUrls = new Set<string>();
@@ -239,7 +287,7 @@
 		const params = new URLSearchParams();
 		const timezone = settings.useAutoTimezone ? localTimezone : settings.timezone;
 
-		params.set('timezone', timezone);
+		if (timezone !== defaultOutput.timezone) params.set('timezone', timezone);
 		if (settings.yearMode === 'current') params.set('year', 'current');
 		else if (settings.yearMode === 'custom') params.set('year', settings.customYear.toString());
 
@@ -295,7 +343,7 @@
 		if (!settings.id.trim()) return '';
 		const params = new URLSearchParams();
 		if (settings.graphType !== defaultOutput.graphType) params.set('type', settings.graphType);
-		if (settings.id !== defaultOutput.id) params.set('id', settings.id);
+		if (settings.id !== DEFAULT_SAMPLE_ID || hasExplicitId) params.set('id', settings.id);
 		if (settings.themeMode === 'fixed') params.set('theme', settings.fixedTheme);
 		else if (settings.palette !== defaultOutput.palette) params.set('theme', settings.palette);
 
@@ -304,7 +352,7 @@
 		return query ? `?${query}` : '';
 	}
 
-	function buildEmbedCode(settings: HeatmapSettingsOutput): string {
+	function buildHtmlEmbed(settings: HeatmapSettingsOutput): string {
 		const alt =
 			settings.graphType === 'snake' ? 'Hackatime snake animation' : 'Hackatime activity heatmap';
 		const image = (src: string) => `<img alt="${alt}" src="${src}">`;
@@ -325,6 +373,16 @@
 			: `<a href="${absoluteViewerUrl}" title="View daily activity details">\n  ${image(imageUrl)}\n</a>`;
 	}
 
+	function buildMarkdownEmbed(settings: HeatmapSettingsOutput): string {
+		const alt =
+			settings.graphType === 'snake' ? 'Hackatime snake animation' : 'Hackatime activity heatmap';
+		const imageUrl = buildApiUrl(settings, resolveTheme(settings, previewTheme));
+		const absoluteViewerUrl = new URL(buildViewerUrl(settings, true), page.url.origin).toString();
+		return settings.graphType === 'snake'
+			? `![${alt}](${imageUrl})`
+			: `[![${alt}](${imageUrl})](${absoluteViewerUrl})`;
+	}
+
 	let currentPreviewUrl = $derived(
 		validSettings?.id.trim()
 			? buildApiUrl(validSettings, resolveTheme(validSettings, previewTheme))
@@ -333,9 +391,40 @@
 	let viewerUrl = $derived(validSettings?.id.trim() ? buildViewerUrl(validSettings) : '');
 	let absoluteViewerUrl = $derived(viewerUrl ? new URL(viewerUrl, page.url.origin).toString() : '');
 	let shareSearch = $derived(validSettings?.id.trim() ? buildShareSearch(validSettings) : '');
-	let embedCode = $derived(validSettings?.id.trim() ? buildEmbedCode(validSettings) : '');
+	let snippetTabs = $derived<SnippetTab[]>(
+		validSettings?.id.trim()
+			? [
+					{ id: 'html', label: 'HTML', code: buildHtmlEmbed(validSettings) },
+					{ id: 'markdown', label: 'Markdown', code: buildMarkdownEmbed(validSettings) },
+					{ id: 'url', label: 'Image URL', code: currentPreviewUrl }
+				]
+			: []
+	);
 
-	let activeGraphType = $derived<GraphType>(validSettings?.graphType ?? values.graphType ?? 'heatmap');
+	let activeGraphType = $derived<GraphType>(
+		validSettings?.graphType ?? values.graphType ?? 'heatmap'
+	);
+	let activePaletteVisual = $derived.by(() => {
+		if (values.themeMode === 'fixed') {
+			return FIXED_PALETTE_VISUALS[values.fixedTheme ?? 'dark'];
+		}
+		const group = ADAPTIVE_PALETTE_VISUALS[values.palette ?? 'github'];
+		return FIXED_PALETTE_VISUALS[previewTheme === 'dark' ? group.dark : group.light];
+	});
+	let selectedPaletteColors = $derived.by(() => {
+		if (values.themeMode === 'fixed') {
+			return FIXED_PALETTE_VISUALS[values.fixedTheme ?? 'dark'].colors;
+		}
+		const group = ADAPTIVE_PALETTE_VISUALS[values.palette ?? 'github'];
+		return FIXED_PALETTE_VISUALS[previewTheme === 'dark' ? group.dark : group.light].colors;
+	});
+	let selectedPaletteLabel = $derived.by(() => {
+		if (values.themeMode === 'fixed') {
+			return FIXED_PALETTE_VISUALS[values.fixedTheme ?? 'dark'].label;
+		}
+		return ADAPTIVE_PALETTE_VISUALS[values.palette ?? 'github'].label;
+	});
+
 	let previewStatus = $derived.by<PreviewStatus>(() => {
 		if (!validSettings || !validSettings.id.trim()) return 'invalid';
 		if (preview.status === 'idle' || preview.url !== currentPreviewUrl) return 'debouncing';
@@ -359,20 +448,20 @@
 		const otherUrl = buildApiUrl(settings, resolveTheme(settings, otherTheme));
 		if (loadedUrls.has(otherUrl)) return;
 		const img = new Image();
-		img.onload = () => rememberLoaded(otherUrl);
+		img.addEventListener('load', () => rememberLoaded(otherUrl), { once: true });
 		img.src = otherUrl;
 	}
 
 	function startFetch(url: string, force = false) {
 		if (!force && loadedUrls.has(url)) {
-			preview = { status: 'ready', url };
+			preview = { status: 'ready', url, lastUrl: url };
 			return;
 		}
 		if (!force && preview.url === url && preview.status === 'loading') return;
 
 		if (force) loadedUrls.delete(url);
 		previewRevision += 1;
-		preview = { status: 'loading', url, revision: previewRevision };
+		preview = { status: 'loading', url, lastUrl: preview.lastUrl, revision: previewRevision };
 	}
 
 	function switchPreviewTheme(next: PageTheme) {
@@ -392,7 +481,7 @@
 		if (loadedUrls.has(url)) {
 			clearTimeout(debounceTimer);
 			if (untrack(() => preview.url !== url || preview.status !== 'ready')) {
-				preview = { status: 'ready', url };
+				preview = { status: 'ready', url, lastUrl: url };
 			}
 			syncShareUrl(nextSearch);
 			return;
@@ -406,7 +495,7 @@
 			return;
 		}
 
-		const delay = hasRequestedInitial ? 300 : 0;
+		const delay = hasRequestedInitial ? 280 : 0;
 		hasRequestedInitial = true;
 
 		debounceTimer = setTimeout(() => {
@@ -441,14 +530,20 @@
 
 	function resetSettings() {
 		previewThemeOverride = null;
-		reset(settingsForm, { initialInput: schemaDefaults });
+		reset(settingsForm, { initialInput: { ...schemaDefaults, id: DEFAULT_SAMPLE_ID } });
 	}
 
 	function focusField(elementId: string) {
-		const element = document.getElementById(elementId);
-		if (!element) return;
-		element.scrollIntoView({ behavior: 'smooth', block: 'center' });
-		element.focus({ preventScroll: true });
+		const isAdvancedField = Array.from(ADVANCED_ERROR_KEYS).some(
+			(key) => BUILDER_FIELD_META[key]?.id === elementId
+		);
+		if (isAdvancedField) advancedOpen = true;
+		requestAnimationFrame(() => {
+			const element = document.getElementById(elementId);
+			if (!element) return;
+			element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+			element.focus({ preventScroll: true });
+		});
 	}
 
 	function retryPreview() {
@@ -466,17 +561,19 @@
 	};
 
 	function imageLoaded(url: string, revision: number) {
-		if (preview.status !== 'loading' || preview.url !== url || preview.revision !== revision) return;
+		if (preview.status !== 'loading' || preview.url !== url || preview.revision !== revision)
+			return;
 		rememberLoaded(url);
-		preview = { status: 'ready', url };
+		preview = { status: 'ready', url, lastUrl: url };
 		if (validSettings && currentPreviewUrl === url) {
 			prefetchOppositeTheme(validSettings, previewTheme);
 		}
 	}
 
 	function imageFailed(url: string, revision: number) {
-		if (preview.status !== 'loading' || preview.url !== url || preview.revision !== revision) return;
-		preview = { status: 'error', url };
+		if (preview.status !== 'loading' || preview.url !== url || preview.revision !== revision)
+			return;
+		preview = { status: 'error', url, lastUrl: preview.lastUrl };
 	}
 
 	const canonicalUrl = $derived(new URL('/', page.url.origin).toString());
@@ -516,7 +613,7 @@
 	options?: InputOptions
 )}
 	<Field.Field class={options?.class} data-invalid={errors ? true : undefined}>
-		<Field.Label for={id}>{label}</Field.Label>
+		<Field.Label for={id} class="text-xs font-medium text-foreground/90">{label}</Field.Label>
 		<Input
 			{...props}
 			{id}
@@ -529,7 +626,9 @@
 			autocomplete={options?.autocomplete}
 			spellcheck={options?.spellcheck}
 			{value}
-			class={options?.type === 'color' ? 'cursor-pointer p-1' : undefined}
+			class={options?.type === 'color'
+				? 'h-9 cursor-pointer p-1'
+				: (options?.inputClass ?? 'h-9 max-sm:text-base')}
 			aria-invalid={!!errors}
 			aria-errormessage={errors ? `${id}-error` : undefined}
 		/>
@@ -549,7 +648,7 @@
 	onValueChange: (value: string) => void
 )}
 	<Field.Field>
-		<Field.Label for={id}>{label}</Field.Label>
+		<Field.Label for={id} class="text-xs font-medium text-foreground/90">{label}</Field.Label>
 		<Select.Root
 			type="single"
 			name={props.name}
@@ -559,7 +658,7 @@
 				if (next) onValueChange(next);
 			}}
 		>
-			<Select.Trigger {...stripSelectHandlers(props)} {id} class="w-full">
+			<Select.Trigger {...stripSelectHandlers(props)} {id} class="h-9 w-full">
 				<Select.Value {placeholder} />
 			</Select.Trigger>
 			<Select.Content>
@@ -583,7 +682,7 @@
 )}
 	<Field.Field orientation="horizontal" class={className}>
 		<Checkbox {...stripHandlers(props)} {id} checked={checked ?? false} {onCheckedChange} />
-		<Field.Label for={id} class="font-normal">{label}</Field.Label>
+		<Field.Label for={id} class="text-xs font-normal text-foreground/90">{label}</Field.Label>
 	</Field.Field>
 {/snippet}
 
@@ -602,136 +701,258 @@
 	{@html `<script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g, '\\u003c')}<\/script>`}
 </svelte:head>
 
-<main class="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-6 sm:px-6">
-	<section class="flex flex-col gap-1">
-		<h1 class="text-2xl font-semibold tracking-tight sm:text-3xl">{SITE_NAME} Builder</h1>
-		<p class="text-sm text-muted-foreground">
-			Customize an activity heatmap or animated snake graph and copy ready-to-embed HTML.
-		</p>
-	</section>
+<main
+	class="mx-auto flex w-full max-w-7xl flex-col gap-8 px-4 py-6 sm:px-6 lg:flex-row lg:items-start lg:gap-10 lg:py-8"
+>
+	<!-- Left control rail -->
+	<aside class="w-full shrink-0 lg:w-88 lg:border-r lg:border-border lg:pr-8">
+		<div class="mb-6">
+			<h1 class="text-lg font-semibold tracking-tight">Graph builder</h1>
+			<p class="mt-0.5 text-sm text-muted-foreground">
+				Configure your Hackatime graph and copy the embed snippet.
+			</p>
+		</div>
 
-	<div class="grid gap-6 lg:grid-cols-12">
-		<Card.Root class="lg:col-span-5">
-			<Card.Header>
-				<Card.Title>Settings</Card.Title>
-				<Card.Description>Changes preview automatically once valid.</Card.Description>
-			</Card.Header>
-			<Card.Content>
-				<Form of={settingsForm} onsubmit={handleSubmit}>
-					<Field.Group class="gap-5">
-						<FormField of={settingsForm} path={['graphType']}>
-							{#snippet children(field)}
-								<Field.Set>
-									<Field.Legend variant="label">Format</Field.Legend>
-									<ToggleGroup.Root
-										type="single"
-										variant="outline"
-										value={field.input}
-										onValueChange={(value) => {
-											if (value === 'heatmap' || value === 'snake') setGraphType(value);
-										}}
-										class="w-full"
-										aria-label="Format"
-									>
-										<ToggleGroup.Item value="heatmap" class="flex-1">Heatmap</ToggleGroup.Item>
-										<ToggleGroup.Item value="snake" class="flex-1">Snake</ToggleGroup.Item>
-									</ToggleGroup.Root>
-								</Field.Set>
-							{/snippet}
-						</FormField>
-
-						<FormField of={settingsForm} path={['id']}>
-							{#snippet children(field)}
-								{@render inputControl('user-id', 'Hackatime ID', field.props, field.input, field.errors, {
-									autocomplete: 'off',
-									spellcheck: false,
-									placeholder: 'Username or ID'
-								})}
-							{/snippet}
-						</FormField>
-
-						<Field.Group class={values.yearMode === 'custom' ? 'grid gap-4 sm:grid-cols-2' : 'grid gap-4'}>
-							<FormField of={settingsForm} path={['yearMode']}>
-								{#snippet children(field)}
-									{@render selectControl(
-										'year-mode',
-										'Time window',
-										YEAR_OPTIONS,
-										'Choose a time window',
-										field.props,
-										field.input,
-										(value) => {
-											if (value !== 'custom') ensureValidField('customYear', schemaDefaults.customYear);
-											field.onInput(value as YearMode);
-										}
-									)}
-								{/snippet}
-							</FormField>
-
-							{#if values.yearMode === 'custom'}
-								<FormField of={settingsForm} path={['customYear']}>
-									{#snippet children(field)}
-										{@render inputControl('custom-year', 'Year', field.props, field.input, field.errors, {
-											type: 'number',
-											min: 2010,
-											max: 2100
-										})}
-									{/snippet}
-								</FormField>
-							{/if}
-						</Field.Group>
-
-						<Field.Group class="grid gap-4 sm:grid-cols-2">
-							<FormField of={settingsForm} path={['themeMode']}>
-								{#snippet children(field)}
-									{@render selectControl(
-										'theme-mode',
-										'Theme',
-										THEME_OPTIONS,
-										'Choose theme behavior',
-										field.props,
-										field.input,
-										(value) => field.onInput(value as ThemeMode)
-									)}
-								{/snippet}
-							</FormField>
-
-							{#if values.themeMode === 'adaptive'}
-								<FormField of={settingsForm} path={['palette']}>
-									{#snippet children(field)}
-										{@render selectControl(
-											'palette',
-											'Palette',
-											ADAPTIVE_PALETTE_OPTIONS,
-											'Choose a palette',
-											field.props,
-											field.input,
-											(value) => field.onInput(value as Palette)
-										)}
-									{/snippet}
-								</FormField>
-							{:else}
-								<FormField of={settingsForm} path={['fixedTheme']}>
-									{#snippet children(field)}
-										{@render selectControl(
-											'palette',
-											'Palette',
-											FIXED_PALETTE_OPTIONS,
-											'Choose a palette',
-											field.props,
-											field.input,
-											(value) => field.onInput(value as FixedTheme)
-										)}
-									{/snippet}
-								</FormField>
-							{/if}
-						</Field.Group>
-
-						<Separator />
-
+		<Form of={settingsForm} onsubmit={handleSubmit}>
+			<Field.Group class="gap-5">
+				<FormField of={settingsForm} path={['graphType']}>
+					{#snippet children(field)}
 						<Field.Set>
-							<Field.Legend variant="label">Display</Field.Legend>
-							<Field.Group class="grid gap-4 sm:grid-cols-2">
+							<Field.Legend variant="label" class="text-xs font-medium text-foreground/90">
+								Graph type
+							</Field.Legend>
+							<ToggleGroup.Root
+								type="single"
+								variant="outline"
+								value={field.input}
+								onValueChange={(value) => {
+									if (value === 'heatmap' || value === 'snake') setGraphType(value);
+								}}
+								class="w-full"
+								aria-label="Graph type"
+							>
+								<ToggleGroup.Item value="heatmap" class="h-9 flex-1">Heatmap</ToggleGroup.Item>
+								<ToggleGroup.Item value="snake" class="h-9 flex-1">Snake</ToggleGroup.Item>
+							</ToggleGroup.Root>
+						</Field.Set>
+					{/snippet}
+				</FormField>
+
+				<FormField of={settingsForm} path={['id']}>
+					{#snippet children(field)}
+						{@render inputControl(
+							'user-id',
+							'Hackatime ID',
+							field.props,
+							field.input,
+							field.errors,
+							{
+								autocomplete: 'off',
+								spellcheck: false,
+								placeholder: 'Username, numeric ID, or Slack ID',
+								inputClass: 'h-9 font-mono text-sm max-sm:text-base'
+							}
+						)}
+					{/snippet}
+				</FormField>
+
+				<Field.Group
+					class={values.yearMode === 'custom' ? 'grid gap-3.5 sm:grid-cols-2' : 'grid gap-3.5'}
+				>
+					<FormField of={settingsForm} path={['yearMode']}>
+						{#snippet children(field)}
+							{@render selectControl(
+								'year-mode',
+								'Time window',
+								YEAR_OPTIONS,
+								'Choose a time window',
+								field.props,
+								field.input,
+								(value) => {
+									if (value !== 'custom') ensureValidField('customYear', schemaDefaults.customYear);
+									field.onInput(value as YearMode);
+								}
+							)}
+						{/snippet}
+					</FormField>
+
+					{#if values.yearMode === 'custom'}
+						<FormField of={settingsForm} path={['customYear']}>
+							{#snippet children(field)}
+								{@render inputControl(
+									'custom-year',
+									'Year',
+									field.props,
+									field.input,
+									field.errors,
+									{
+										type: 'number',
+										min: 2010,
+										max: 2100,
+										inputClass: 'h-9 tabular-nums max-sm:text-base'
+									}
+								)}
+							{/snippet}
+						</FormField>
+					{/if}
+				</Field.Group>
+
+				<Field.Group class="grid gap-3.5 border-t border-border pt-5">
+					<FormField of={settingsForm} path={['themeMode']}>
+						{#snippet children(field)}
+							{@render selectControl(
+								'theme-mode',
+								'Theme mode',
+								THEME_OPTIONS,
+								'Choose theme behavior',
+								field.props,
+								field.input,
+								(value) => field.onInput(value as ThemeMode)
+							)}
+						{/snippet}
+					</FormField>
+
+					{#if values.themeMode === 'adaptive'}
+						<FormField of={settingsForm} path={['palette']}>
+							{#snippet children(field)}
+								<Field.Field>
+									<Field.Label for="palette" class="text-xs font-medium text-foreground/90">
+										Palette
+									</Field.Label>
+									<Select.Root
+										type="single"
+										name={field.props.name}
+										items={ADAPTIVE_PALETTE_OPTIONS}
+										value={field.input}
+										onValueChange={(next) => {
+											if (next) field.onInput(next as Palette);
+										}}
+									>
+										<Select.Trigger
+											{...stripSelectHandlers(field.props)}
+											id="palette"
+											class="h-9 w-full"
+										>
+											<span class="flex min-w-0 items-center gap-2.5">
+												<PaletteSwatches colors={selectedPaletteColors} />
+												<span class="truncate">{selectedPaletteLabel}</span>
+											</span>
+										</Select.Trigger>
+										<Select.Content>
+											<Select.Group>
+												{#each ADAPTIVE_PALETTE_OPTIONS as option (option.value)}
+													<Select.Item value={option.value} label={option.label}>
+														<span class="flex items-center gap-2.5">
+															<PaletteSwatches
+																colors={FIXED_PALETTE_VISUALS[
+																	previewTheme === 'dark'
+																		? ADAPTIVE_PALETTE_VISUALS[option.value as Palette].dark
+																		: ADAPTIVE_PALETTE_VISUALS[option.value as Palette].light
+																].colors}
+															/>
+															<span>{option.label}</span>
+														</span>
+													</Select.Item>
+												{/each}
+											</Select.Group>
+										</Select.Content>
+									</Select.Root>
+								</Field.Field>
+							{/snippet}
+						</FormField>
+					{:else}
+						<FormField of={settingsForm} path={['fixedTheme']}>
+							{#snippet children(field)}
+								<Field.Field>
+									<Field.Label for="palette" class="text-xs font-medium text-foreground/90">
+										Palette
+									</Field.Label>
+									<Select.Root
+										type="single"
+										name={field.props.name}
+										items={FIXED_PALETTE_OPTIONS}
+										value={field.input}
+										onValueChange={(next) => {
+											if (next) field.onInput(next as FixedTheme);
+										}}
+									>
+										<Select.Trigger
+											{...stripSelectHandlers(field.props)}
+											id="palette"
+											class="h-9 w-full"
+										>
+											<span class="flex min-w-0 items-center gap-2.5">
+												<PaletteSwatches colors={selectedPaletteColors} />
+												<span class="truncate">{selectedPaletteLabel}</span>
+											</span>
+										</Select.Trigger>
+										<Select.Content>
+											<Select.Group>
+												{#each FIXED_PALETTE_OPTIONS as option (option.value)}
+													<Select.Item value={option.value} label={option.label}>
+														<span class="flex items-center gap-2.5">
+															<PaletteSwatches
+																colors={FIXED_PALETTE_VISUALS[option.value as FixedTheme].colors}
+															/>
+															<span>{option.label}</span>
+														</span>
+													</Select.Item>
+												{/each}
+											</Select.Group>
+										</Select.Content>
+									</Select.Root>
+								</Field.Field>
+							{/snippet}
+						</FormField>
+					{/if}
+
+					{#if values.graphType === 'heatmap'}
+						<FormField of={settingsForm} path={['labels']}>
+							{#snippet children(field)}
+								{@render checkboxControl(
+									'labels',
+									'Show month labels and legend',
+									field.props,
+									field.input,
+									(checked) => field.onInput(checked)
+								)}
+							{/snippet}
+						</FormField>
+					{/if}
+				</Field.Group>
+
+				<!-- Collapsible Advanced section -->
+				<div class="border-t border-border pt-4">
+					<button
+						type="button"
+						onclick={() => (advancedOpen = !advancedOpen)}
+						aria-expanded={advancedOpen}
+						aria-controls="advanced-settings"
+						class="flex w-full items-center justify-between gap-2 rounded-md py-1 text-left text-xs font-medium text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+					>
+						<span class="inline-flex items-center gap-2">
+							<IconAdjustmentsHorizontal class="size-3.5" aria-hidden="true" />
+							<span>Advanced options</span>
+							{#if advancedErrorCount > 0}
+								<span
+									class="rounded-full bg-destructive/12 px-1.5 py-0.5 text-[11px] font-medium text-destructive tabular-nums"
+								>
+									{advancedErrorCount}
+									{advancedErrorCount === 1 ? 'error' : 'errors'}
+								</span>
+							{/if}
+						</span>
+						<IconChevronDown
+							class={advancedOpen
+								? 'size-4 rotate-180 transition-transform duration-150'
+								: 'size-4 transition-transform duration-150'}
+							aria-hidden="true"
+						/>
+					</button>
+
+					{#if advancedOpen}
+						<div id="advanced-settings" class="mt-4 flex flex-col gap-5">
+							<Field.Group class="grid gap-3.5 sm:grid-cols-2">
 								<FormField of={settingsForm} path={['timezone']}>
 									{#snippet children(field)}
 										{@render inputControl(
@@ -740,7 +961,11 @@
 											field.props,
 											values.useAutoTimezone ? localTimezone : field.input,
 											field.errors,
-											{ readonly: values.useAutoTimezone, class: 'sm:col-span-2' }
+											{
+												readonly: values.useAutoTimezone,
+												class: 'sm:col-span-2',
+												inputClass: 'h-9 font-mono text-xs max-sm:text-base'
+											}
 										)}
 									{/snippet}
 								</FormField>
@@ -749,7 +974,7 @@
 									{#snippet children(field)}
 										{@render checkboxControl(
 											'auto-timezone',
-											'Use local timezone',
+											'Use browser timezone',
 											field.props,
 											field.input,
 											(checked) => {
@@ -763,22 +988,38 @@
 
 								<FormField of={settingsForm} path={['cellSize']}>
 									{#snippet children(field)}
-										{@render inputControl('cell-size', 'Cell size (px)', field.props, field.input, field.errors, {
-											type: 'number',
-											min: 1,
-											max: 50
-										})}
+										{@render inputControl(
+											'cell-size',
+											'Cell size (px)',
+											field.props,
+											field.input,
+											field.errors,
+											{
+												type: 'number',
+												min: 1,
+												max: 50,
+												inputClass: 'h-9 tabular-nums max-sm:text-base'
+											}
+										)}
 									{/snippet}
 								</FormField>
 
 								{#if values.graphType === 'heatmap'}
 									<FormField of={settingsForm} path={['padding']}>
 										{#snippet children(field)}
-											{@render inputControl('cell-gap', 'Cell gap (px)', field.props, field.input, field.errors, {
-												type: 'number',
-												min: 0,
-												max: 20
-											})}
+											{@render inputControl(
+												'cell-gap',
+												'Cell gap (px)',
+												field.props,
+												field.input,
+												field.errors,
+												{
+													type: 'number',
+													min: 0,
+													max: 20,
+													inputClass: 'h-9 tabular-nums max-sm:text-base'
+												}
+											)}
 										{/snippet}
 									</FormField>
 
@@ -790,7 +1031,12 @@
 												field.props,
 												field.input,
 												field.errors,
-												{ type: 'number', min: 0, max: 100, class: 'sm:col-span-2' }
+												{
+													type: 'number',
+													min: 0,
+													max: 100,
+													inputClass: 'h-9 tabular-nums max-sm:text-base'
+												}
 											)}
 										{/snippet}
 									</FormField>
@@ -798,229 +1044,320 @@
 									<FormField of={settingsForm} path={['format']}>
 										{#snippet children(field)}
 											{@render selectControl(
-											'output-format',
-											'Image format',
-											OUTPUT_FORMAT_OPTIONS,
-											'Choose an image format',
-											field.props,
-											field.input,
-											(value) => field.onInput(value as OutputFormat)
-											)}
-										{/snippet}
-									</FormField>
-
-									<FormField of={settingsForm} path={['labels']}>
-										{#snippet children(field)}
-											{@render checkboxControl(
-												'labels',
-												'Show labels',
+												'output-format',
+												'Image format',
+												OUTPUT_FORMAT_OPTIONS,
+												'Choose an image format',
 												field.props,
 												field.input,
-												(checked) => field.onInput(checked),
-												'sm:col-span-2'
+												(value) => field.onInput(value as OutputFormat)
 											)}
 										{/snippet}
 									</FormField>
 								{:else}
 									<FormField of={settingsForm} path={['dotSize']}>
 										{#snippet children(field)}
-											{@render inputControl('dot-size', 'Dot size (px)', field.props, field.input, field.errors, {
-												type: 'number',
-												min: 1,
-												max: 40
-											})}
+											{@render inputControl(
+												'dot-size',
+												'Dot size (px)',
+												field.props,
+												field.input,
+												field.errors,
+												{
+													type: 'number',
+													min: 1,
+													max: 40,
+													inputClass: 'h-9 tabular-nums max-sm:text-base'
+												}
+											)}
 										{/snippet}
 									</FormField>
 
 									<FormField of={settingsForm} path={['speed']}>
 										{#snippet children(field)}
-											{@render inputControl('speed', 'Step speed (ms)', field.props, field.input, field.errors, {
-												type: 'number',
-												min: 20,
-												max: 1000,
-												step: 10
-											})}
+											{@render inputControl(
+												'speed',
+												'Step speed (ms)',
+												field.props,
+												field.input,
+												field.errors,
+												{
+													type: 'number',
+													min: 20,
+													max: 1000,
+													step: 10,
+													inputClass: 'h-9 tabular-nums max-sm:text-base'
+												}
+											)}
 										{/snippet}
 									</FormField>
 
 									<FormField of={settingsForm} path={['snakeColor']}>
 										{#snippet children(field)}
-											{@render inputControl('snake-color', 'Snake color', field.props, field.input, field.errors, {
-												type: 'color'
-											})}
+											<Field.Field data-invalid={field.errors ? true : undefined}>
+												<Field.Label
+													for="snake-color"
+													class="text-xs font-medium text-foreground/90"
+												>
+													Snake color
+												</Field.Label>
+												<div class="flex items-center gap-2">
+													<Input
+														{...field.props}
+														id="snake-color"
+														type="color"
+														value={field.input}
+														class="h-9 w-12 shrink-0 cursor-pointer p-1"
+														aria-invalid={!!field.errors}
+													/>
+													<span class="font-mono text-xs text-muted-foreground tabular-nums">
+														{field.input}
+													</span>
+												</div>
+												{#if field.errors}
+													<Field.Error id="snake-color-error">{field.errors[0]}</Field.Error>
+												{/if}
+											</Field.Field>
 										{/snippet}
 									</FormField>
 								{/if}
 							</Field.Group>
-						</Field.Set>
 
-						<Field.Set>
-							<Field.Legend variant="label">Activity thresholds (%)</Field.Legend>
-							<Field.Description>
-								Set the percentage cutoff for each color level (Low &lt; Medium &lt; High).
-							</Field.Description>
-							<Field.Group class="grid grid-cols-3 gap-3">
-								<FormField of={settingsForm} path={['ranges', 'low']}>
-									{#snippet children(field)}
-										{@render inputControl('range-low', 'Low', field.props, field.input, field.errors, {
-											type: 'number',
-											min: 1,
-											max: 98
-										})}
-									{/snippet}
-								</FormField>
+							<Field.Set class="border-t border-border pt-4">
+								<Field.Legend variant="label" class="text-xs font-medium text-foreground/90">
+									Intensity thresholds (%)
+								</Field.Legend>
+								<Field.Description class="text-xs">
+									Cutoff percentages from least to most active (Low &lt; Mid &lt; High).
+								</Field.Description>
+								<Field.Group class="grid grid-cols-3 gap-2.5">
+									<FormField of={settingsForm} path={['ranges', 'low']}>
+										{#snippet children(field)}
+											{@render inputControl(
+												'range-low',
+												'Low',
+												field.props,
+												field.input,
+												field.errors,
+												{
+													type: 'number',
+													min: 1,
+													max: 98,
+													inputClass: 'h-9 tabular-nums max-sm:text-base'
+												}
+											)}
+										{/snippet}
+									</FormField>
 
-								<FormField of={settingsForm} path={['ranges', 'mid']}>
-									{#snippet children(field)}
-										{@render inputControl('range-mid', 'Medium', field.props, field.input, field.errors, {
-											type: 'number',
-											min: 2,
-											max: 99
-										})}
-									{/snippet}
-								</FormField>
+									<FormField of={settingsForm} path={['ranges', 'mid']}>
+										{#snippet children(field)}
+											{@render inputControl(
+												'range-mid',
+												'Mid',
+												field.props,
+												field.input,
+												field.errors,
+												{
+													type: 'number',
+													min: 2,
+													max: 99,
+													inputClass: 'h-9 tabular-nums max-sm:text-base'
+												}
+											)}
+										{/snippet}
+									</FormField>
 
-								<FormField of={settingsForm} path={['ranges', 'high']}>
-									{#snippet children(field)}
-										{@render inputControl('range-high', 'High', field.props, field.input, field.errors, {
-											type: 'number',
-											min: 3,
-											max: 100
-										})}
-									{/snippet}
-								</FormField>
-							</Field.Group>
-						</Field.Set>
-
-						<div class="flex gap-2">
-							<Button type="button" variant="outline" onclick={resetSettings} disabled={isDefault}>
-								Reset
-							</Button>
-						<Button type="submit" disabled={!validSettings?.id.trim()} class="flex-1">
-								<IconRefresh data-icon="inline-start" />
-								Refresh preview
-							</Button>
+									<FormField of={settingsForm} path={['ranges', 'high']}>
+										{#snippet children(field)}
+											{@render inputControl(
+												'range-high',
+												'High',
+												field.props,
+												field.input,
+												field.errors,
+												{
+													type: 'number',
+													min: 3,
+													max: 100,
+													inputClass: 'h-9 tabular-nums max-sm:text-base'
+												}
+											)}
+										{/snippet}
+									</FormField>
+								</Field.Group>
+							</Field.Set>
 						</div>
-					</Field.Group>
-				</Form>
-			</Card.Content>
-		</Card.Root>
+					{/if}
+				</div>
 
-		<div class="grid min-w-0 content-start gap-6 lg:col-span-7">
-			<Card.Root aria-busy={isUpdating}>
-				<Card.Header>
-					<Card.Title>Preview</Card.Title>
-					<Card.Description>
-						{#if previewStatus === 'invalid'}
-							Paused until settings errors are fixed.
-						{:else if previewStatus === 'debouncing'}
-							Waiting to apply your changes…
-						{:else if previewStatus === 'loading'}
-							Loading preview from Hackatime…
-						{:else if previewStatus === 'error'}
-							Unable to load preview for these settings.
-						{:else if values.themeMode === 'fixed'}
-							Fixed theme on a {previewTheme} background.
-						{:else}
-							Showing {previewTheme} mode preview.
-						{/if}
-					</Card.Description>
-					<Card.Action>
-						<ToggleGroup.Root
-							type="single"
-							variant="outline"
-							size="sm"
-							value={previewTheme}
-							onValueChange={(value) => {
-								if (value === 'light' || value === 'dark') switchPreviewTheme(value);
-							}}
-							aria-label="Preview theme"
-						>
-							<ToggleGroup.Item value="light" aria-label="Preview light mode" title="Light preview">
-								<IconSun />
-								<span class="hidden sm:inline">Light</span>
-							</ToggleGroup.Item>
-							<ToggleGroup.Item value="dark" aria-label="Preview dark mode" title="Dark preview">
-								<IconMoon />
-								<span class="hidden sm:inline">Dark</span>
-							</ToggleGroup.Item>
-						</ToggleGroup.Root>
-					</Card.Action>
-				</Card.Header>
-				<Card.Content>
-					<ActivityPreview
-						status={previewStatus}
-						graphType={activeGraphType}
-						theme={previewTheme}
-						imageUrl={preview.status === 'ready' ? preview.url : ''}
-						alt={activeGraphType === 'snake'
-							? 'Animated coding activity snake preview'
-							: 'Coding activity heatmap preview'}
-						href={isReady && activeGraphType === 'heatmap' ? viewerUrl : undefined}
-						linkTitle="Open detailed activity stats"
-						loadingText={previewStatus === 'debouncing' ? 'Updating preview…' : 'Rendering image…'}
-						errorTitle={previewStatus === 'invalid'
-							? validSettings && !validSettings.id.trim()
-								? 'Enter a Hackatime ID to preview'
-								: `Fix ${formErrors.length} ${formErrors.length === 1 ? 'setting' : 'settings'} to preview`
-							: 'Preview unavailable'}
-						errorDescription={previewStatus === 'invalid'
-							? 'The preview is hidden while there are invalid inputs.'
-							: 'Check that the Hackatime ID exists and has public stats enabled, then try again.'}
-						onRetry={previewStatus === 'error' ? retryPreview : undefined}
+				<div class="flex items-center gap-2 border-t border-border pt-4">
+					<Button
+						type="button"
+						variant="ghost"
+						size="sm"
+						onclick={resetSettings}
+						disabled={isDefault}
+						class="text-muted-foreground hover:text-foreground"
 					>
-						{#if previewStatus === 'invalid' && formErrors.length}
-							<ValidationErrorList errors={formErrors} onFocus={focusField} />
-						{/if}
-					</ActivityPreview>
+						<IconRotateClockwise data-icon="inline-start" />
+						Reset
+					</Button>
+					<Button
+						type="submit"
+						variant="outline"
+						size="sm"
+						disabled={!validSettings?.id.trim()}
+						class="ml-auto"
+					>
+						<IconRefresh data-icon="inline-start" />
+						Refresh
+					</Button>
+				</div>
+			</Field.Group>
+		</Form>
+	</aside>
 
-					{#if preview.status === 'loading' && validSettings}
-						{@render preloadImage(preview.url, preview.revision)}
-					{/if}
-				</Card.Content>
-				<Card.Footer class="flex flex-wrap gap-2">
-					{#if isReady}
-						<Button href={viewerUrl}>View stats</Button>
-					{:else}
-						<Button disabled>View stats</Button>
-					{/if}
-					<CopyButton
-						text={absoluteViewerUrl}
-						label="Copy link"
-						copiedLabel="Link copied"
-						failedLabel="Copy failed"
-						disabled={!isReady}
-					/>
-				</Card.Footer>
-			</Card.Root>
-
-			<Card.Root>
-				<Card.Header>
-					<Card.Title>Embed code</Card.Title>
-					<Card.Description>
+	<!-- Right sticky preview + embed canvas -->
+	<section class="flex min-w-0 flex-1 flex-col gap-6 lg:sticky lg:top-20" aria-busy={isUpdating}>
+		<div class="flex flex-col gap-3">
+			<div class="flex flex-wrap items-center justify-between gap-3">
+				<div class="flex min-w-0 items-center gap-2.5">
+					<h2 class="text-sm font-semibold tracking-tight">Preview</h2>
+					<span class="text-xs text-muted-foreground">
 						{#if previewStatus === 'invalid'}
-							Hidden until all settings are valid.
+							Paused — fix settings
+						{:else if previewStatus === 'debouncing' || previewStatus === 'loading'}
+							Updating…
 						{:else if previewStatus === 'error'}
-							Hidden because the preview could not load.
+							Load failed
+						{:else if values.themeMode === 'fixed'}
+							{selectedPaletteLabel}
 						{:else}
-							Paste this HTML into a README or website.
+							{selectedPaletteLabel} · {previewTheme}
 						{/if}
-					</Card.Description>
-				</Card.Header>
-				<Card.Content>
-					{#if previewStatus === 'invalid'}
-						<div class="rounded-md border border-dashed p-4 text-sm text-muted-foreground">
-							Fix the highlighted settings errors above to generate embed code.
-						</div>
-					{:else if previewStatus === 'error'}
-						<div class="rounded-md border border-dashed p-4 text-sm text-muted-foreground">
-							Verify your Hackatime ID and retry the preview to generate a working embed snippet.
-						</div>
-					{:else if embedCode}
-						<CodeSnippet code={embedCode} class="w-full" />
-					{/if}
-				</Card.Content>
-			</Card.Root>
+					</span>
+				</div>
+
+				<ToggleGroup.Root
+					type="single"
+					variant="outline"
+					size="sm"
+					value={previewTheme}
+					onValueChange={(value) => {
+						if (value === 'light' || value === 'dark') switchPreviewTheme(value);
+					}}
+					aria-label="Preview backdrop theme"
+				>
+					<ToggleGroup.Item value="light" aria-label="Preview light mode" title="Light preview">
+						<IconSun />
+						<span class="hidden sm:inline">Light</span>
+					</ToggleGroup.Item>
+					<ToggleGroup.Item value="dark" aria-label="Preview dark mode" title="Dark preview">
+						<IconMoon />
+						<span class="hidden sm:inline">Dark</span>
+					</ToggleGroup.Item>
+				</ToggleGroup.Root>
+			</div>
+
+			<ActivityPreview
+				status={previewStatus}
+				graphType={activeGraphType}
+				paletteVisual={activePaletteVisual}
+				imageUrl={preview.status === 'ready' ? preview.url : preview.lastUrl}
+				alt={activeGraphType === 'snake'
+					? 'Animated coding activity snake preview'
+					: 'Coding activity heatmap preview'}
+				href={isReady && activeGraphType === 'heatmap' ? viewerUrl : undefined}
+				linkTitle="Open detailed activity stats"
+				loadingText={previewStatus === 'debouncing' ? 'Updating…' : 'Rendering…'}
+				errorTitle={previewStatus === 'invalid'
+					? validSettings && !validSettings.id.trim()
+						? 'Enter a Hackatime ID to preview'
+						: `Fix ${formErrors.length} ${formErrors.length === 1 ? 'setting' : 'settings'} to preview`
+					: 'Preview unavailable'}
+				errorDescription={previewStatus === 'invalid'
+					? 'Enter a valid Hackatime ID or fix the highlighted fields on the left.'
+					: 'Check that the Hackatime ID exists and has public stats enabled, then try again.'}
+				onRetry={previewStatus === 'error' ? retryPreview : undefined}
+			>
+				{#if previewStatus === 'invalid' && formErrors.length}
+					<ValidationErrorList errors={formErrors} onFocus={focusField} />
+				{/if}
+			</ActivityPreview>
+
+			{#if preview.status === 'loading' && validSettings}
+				{@render preloadImage(preview.url, preview.revision)}
+			{/if}
+
+			<div class="flex flex-wrap items-center gap-2">
+				{#if isReady}
+					<Button href={viewerUrl} size="sm">
+						<IconChartBar data-icon="inline-start" />
+						View stats
+					</Button>
+				{:else}
+					<Button disabled size="sm">
+						<IconChartBar data-icon="inline-start" />
+						View stats
+					</Button>
+				{/if}
+				<CopyButton
+					text={absoluteViewerUrl}
+					label="Copy share link"
+					copiedLabel="Link copied"
+					failedLabel="Copy failed"
+					size="sm"
+					disabled={!isReady}
+				/>
+				{#if currentPreviewUrl && isReady}
+					<Button
+						href={currentPreviewUrl}
+						target="_blank"
+						rel="noopener noreferrer"
+						variant="ghost"
+						size="sm"
+						class="text-muted-foreground hover:text-foreground"
+					>
+						<IconExternalLink data-icon="inline-start" />
+						Open image
+					</Button>
+				{/if}
+			</div>
 		</div>
-	</div>
+
+		<div class="flex flex-col gap-2.5 border-t border-border pt-6">
+			<div>
+				<h2 class="text-sm font-semibold tracking-tight">Embed snippet</h2>
+				<p class="mt-0.5 text-xs text-muted-foreground">
+					{#if previewStatus === 'invalid'}
+						Fix invalid settings to generate your embed snippet.
+					{:else if previewStatus === 'error'}
+						Verify your Hackatime ID to generate a working embed snippet.
+					{:else if values.themeMode === 'adaptive' && activeSnippetTab === 'html'}
+						Automatically switches between light and dark themes in GitHub READMEs.
+					{:else if activeSnippetTab === 'markdown'}
+						Ready to paste into Markdown documents.
+					{:else}
+						Direct image URL for custom embeds.
+					{/if}
+				</p>
+			</div>
+
+			{#if previewStatus === 'invalid'}
+				<div
+					class="rounded-lg border border-dashed border-border bg-surface-subtle/50 p-4 text-xs text-muted-foreground"
+				>
+					Fix the highlighted settings errors to generate embed code.
+				</div>
+			{:else if previewStatus === 'error'}
+				<div
+					class="rounded-lg border border-dashed border-border bg-surface-subtle/50 p-4 text-xs text-muted-foreground"
+				>
+					Retry the preview above once the Hackatime ID resolves.
+				</div>
+			{:else if snippetTabs.length}
+				<CodeSnippet tabs={snippetTabs} bind:activeTab={activeSnippetTab} />
+			{/if}
+		</div>
+	</section>
 </main>

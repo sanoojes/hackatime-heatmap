@@ -8,8 +8,9 @@ export const PALETTES = ['github', 'catppuccin'] as const;
 export const FIXED_THEMES = ['dark', 'light', 'catppuccin_dark', 'catppuccin_light'] as const;
 export const ALL_THEMES = [...FIXED_THEMES, 'auto', 'catppuccin'] as const;
 export const SNAKE_DEFAULT_CELL_SIZE = 14;
-export const DEFAULT_TIMEZONE = 'Europe/London';
+export const DEFAULT_TIMEZONE = 'UTC';
 export const DEFAULT_RANGES = '70,30,10';
+export const DEFAULT_SAMPLE_ID = '263';
 
 export type GraphType = (typeof GRAPH_TYPES)[number];
 export type OutputFormat = (typeof OUTPUT_FORMATS)[number];
@@ -43,8 +44,8 @@ const timezoneSchema = v.pipe(
 	v.check((timezone) => !/^[+-]/.test(timezone), 'Enter an IANA timezone, not a UTC offset.'),
 	v.check((timezone) => {
 		try {
-			const canonical = new Intl.DateTimeFormat('en-US', { timeZone: timezone })
-				.resolvedOptions().timeZone;
+			const canonical = new Intl.DateTimeFormat('en-US', { timeZone: timezone }).resolvedOptions()
+				.timeZone;
 			return canonical === timezone;
 		} catch {
 			return false;
@@ -100,9 +101,8 @@ export const HeatmapSettingsSchema = v.object({
 	format: v.optional(v.picklist(OUTPUT_FORMATS), 'svg'),
 	id: v.optional(v.union([v.literal(''), idSchema]), ''),
 	yearMode: v.optional(v.picklist(YEAR_MODES), 'recent'),
-	customYear: v.optional(
-		integerStringRange(2010, 2100, 'Year'),
-		() => new Date().getFullYear().toString()
+	customYear: v.optional(integerStringRange(2010, 2100, 'Year'), () =>
+		new Date().getFullYear().toString()
 	),
 	themeMode: v.optional(v.picklist(THEME_MODES), 'adaptive'),
 	palette: v.optional(v.picklist(PALETTES), 'github'),
@@ -197,10 +197,7 @@ const booleanQuerySchema = v.pipe(
 );
 
 const CommonViewQuerySchema = v.object({
-	type: v.optional(
-		v.picklist(GRAPH_TYPES, 'Format must be "heatmap" or "snake".'),
-		'heatmap'
-	),
+	type: v.optional(v.picklist(GRAPH_TYPES, 'Format must be "heatmap" or "snake".'), 'heatmap'),
 	format: v.optional(v.picklist(OUTPUT_FORMATS), 'svg'),
 	id: idSchema,
 	timezone: v.optional(timezoneSchema, DEFAULT_TIMEZONE),
@@ -273,7 +270,7 @@ export function extractValidationErrors(
 	return items;
 }
 
-export function parseViewParams(searchParams: URLSearchParams): ViewParamsResult {
+export function parseViewParams(searchParams: Pick<URLSearchParams, 'get'>): ViewParamsResult {
 	const rawId = searchParams.get('id');
 	if (rawId === null || rawId.trim() === '') {
 		return { kind: 'missing-id' };
@@ -283,8 +280,31 @@ export function parseViewParams(searchParams: URLSearchParams): ViewParamsResult
 	const isSnake = rawType === 'snake';
 	const schema = isSnake ? SnakeViewQuerySchema : HeatmapViewQuerySchema;
 	const keys = isSnake
-		? ['type', 'id', 'timezone', 'theme', 'ranges', 'year', 'cell_size', 'dot_size', 'speed', 'snake_color']
-		: ['type', 'id', 'timezone', 'theme', 'ranges', 'year', 'cell_size', 'format', 'padding', 'rounding', 'labels'];
+		? [
+				'type',
+				'id',
+				'timezone',
+				'theme',
+				'ranges',
+				'year',
+				'cell_size',
+				'dot_size',
+				'speed',
+				'snake_color'
+			]
+		: [
+				'type',
+				'id',
+				'timezone',
+				'theme',
+				'ranges',
+				'year',
+				'cell_size',
+				'format',
+				'padding',
+				'rounding',
+				'labels'
+			];
 
 	const raw: Record<string, string> = {};
 	for (const key of keys) {
@@ -309,11 +329,7 @@ export function parseViewParams(searchParams: URLSearchParams): ViewParamsResult
 	};
 }
 
-const finiteNonNegativeNumber = v.pipe(
-	v.number(),
-	v.finite(),
-	v.minValue(0)
-);
+const finiteNonNegativeNumber = v.pipe(v.number(), v.finite(), v.minValue(0));
 
 export const LanguageStatSchema = v.object({
 	name: v.pipe(v.string(), v.minLength(1)),

@@ -1,17 +1,30 @@
 {
-	"name": "materiaq-workspace",
+	"name": "hackatime-heatmap-workspace",
 	"private": true,
 	"workspaces": [
 		"frontend"
 	],
 	"scripts": {
-		"lint": "oxlint frontend && bun --filter frontend check",
-		"format": "oxfmt package.json .oxlintrc.json .oxfmtrc.json frontend",
-		"format:check": "oxfmt --check package.json .oxlintrc.json .oxfmtrc.json frontend"
+		"dev": "turbo run dev --filter=frontend",
+		"dev:api": "bacon --headless run-long",
+		"dev:bacon": "bacon run-long",
+		"build": "turbo run build build:api",
+		"build:api": "cargo build --release --locked",
+		"lint": "turbo run lint lint:root lint:api",
+		"lint:root": "oxlint frontend",
+		"lint:api": "cargo clippy --all-targets --locked -- -D warnings",
+		"test": "turbo run test:api",
+		"test:api": "cargo test --locked",
+		"format": "oxfmt package.json turbo.json .oxlintrc.json .oxfmtrc.json frontend && cargo fmt --all",
+		"format:check": "turbo run format:check:root format:check:api",
+		"format:check:root": "oxfmt --check package.json turbo.json .oxlintrc.json .oxfmtrc.json frontend",
+		"format:check:api": "cargo fmt --all -- --check",
+		"bacon": "bacon"
 	},
 	"devDependencies": {
 		"oxfmt": "^0.83.0",
-		"oxlint": "^1.98.0"
+		"oxlint": "^1.98.0",
+		"turbo": "^2.11.18"
 	},
 	"packageManager": "bun@1.4.2"
 }

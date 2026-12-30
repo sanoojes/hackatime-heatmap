@@ -1,5 +1,4 @@
 <script lang="ts">
-	import * as Card from '#lib/components/ui/card/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
 	import CopyButton from '#lib/components/CopyButton.svelte';
@@ -32,40 +31,50 @@
 	}
 </script>
 
-<Card.Root aria-busy={state.status === 'loading'}>
-	<Card.Header>
-		<Card.Title>Activity stats</Card.Title>
-		<Card.Description>From Hackatime’s public stats API.</Card.Description>
-		<Card.Action>
-			<CopyButton
-				text={statsUrl ?? ''}
-				label="Copy stats link"
-				size="sm"
-				disabled={state.status !== 'ready' || !statsUrl}
-			/>
-		</Card.Action>
-	</Card.Header>
-	<Card.Content class="min-h-24">
+<section
+	aria-busy={state.status === 'loading'}
+	class="rounded-lg border border-border bg-background"
+>
+	<div class="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+		<div>
+			<h2 class="text-sm font-semibold tracking-tight">Activity summary</h2>
+			<p class="text-xs text-muted-foreground">Public stats reported by Hackatime</p>
+		</div>
+		<CopyButton
+			text={statsUrl ?? ''}
+			label="Copy API URL"
+			copiedLabel="URL copied"
+			size="xs"
+			variant="ghost"
+			disabled={state.status !== 'ready' || !statsUrl}
+		/>
+	</div>
+
+	<div class="px-5 py-5">
 		{#if state.status === 'loading' || state.status === 'idle'}
 			<div role="status" aria-label="Loading activity stats">
-				<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+				<div class="grid grid-cols-1 gap-5 sm:grid-cols-3">
 					{#each { length: 3 } as _, i (i)}
-						<div class="flex flex-col gap-2 rounded-md border p-4">
-							<Skeleton class="h-4 w-24" aria-hidden="true" />
-							<Skeleton class="h-8 w-20" aria-hidden="true" />
+						<div class="flex flex-col gap-2">
+							<Skeleton class="h-3.5 w-20" aria-hidden="true" />
+							<Skeleton class="h-7 w-24" aria-hidden="true" />
 						</div>
 					{/each}
 				</div>
-				<div class="mt-6 flex flex-col gap-3">
-					<Skeleton class="h-4 w-28" aria-hidden="true" />
+				<div class="mt-6 flex flex-col gap-3 border-t border-border pt-5">
+					<Skeleton class="h-3.5 w-24" aria-hidden="true" />
 					{#each SKELETON_BARS as width, i (i)}
 						<div class="flex flex-col gap-1.5">
 							<div class="flex items-center justify-between gap-4">
-								<Skeleton class="h-4 w-24" aria-hidden="true" />
-								<Skeleton class="h-4 w-16" aria-hidden="true" />
+								<Skeleton class="h-3.5 w-24" aria-hidden="true" />
+								<Skeleton class="h-3.5 w-16" aria-hidden="true" />
 							</div>
 							<div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-								<Skeleton class="h-full rounded-full" style={`width: ${width}%`} aria-hidden="true" />
+								<Skeleton
+									class="h-full rounded-full"
+									style={`width: ${width}%`}
+									aria-hidden="true"
+								/>
 							</div>
 						</div>
 					{/each}
@@ -84,46 +93,47 @@
 		{:else}
 			<dl
 				class={state.data.streak !== null
-					? 'grid grid-cols-1 gap-4 sm:grid-cols-3'
-					: 'grid grid-cols-1 gap-4 sm:grid-cols-2'}
+					? 'grid grid-cols-1 divide-y divide-border sm:grid-cols-3 sm:divide-x sm:divide-y-0'
+					: 'grid grid-cols-1 divide-y divide-border sm:grid-cols-2 sm:divide-x sm:divide-y-0'}
 			>
-				<div class="rounded-md border p-4">
-					<dt class="text-sm text-muted-foreground">Coding time</dt>
-					<dd class="mt-1 text-2xl font-semibold tabular-nums">
+				<div class="pb-4 sm:pr-6 sm:pb-0">
+					<dt class="text-xs text-muted-foreground">Total coding time</dt>
+					<dd class="mt-1 text-2xl font-semibold tracking-tight tabular-nums">
 						{formatDuration(state.data.total_seconds)}
 					</dd>
 				</div>
-				<div class="rounded-md border p-4">
-					<dt class="text-sm text-muted-foreground">Daily average</dt>
-					<dd class="mt-1 text-2xl font-semibold tabular-nums">
+				<div class="py-4 sm:px-6 sm:py-0">
+					<dt class="text-xs text-muted-foreground">Daily average</dt>
+					<dd class="mt-1 text-2xl font-semibold tracking-tight tabular-nums">
 						{formatDuration(state.data.daily_average)}
 					</dd>
 				</div>
 				{#if state.data.streak !== null}
-					<div class="rounded-md border p-4">
-						<dt class="text-sm text-muted-foreground">Streak</dt>
-						<dd class="mt-1 text-2xl font-semibold tabular-nums">
-							{state.data.streak} {state.data.streak === 1 ? 'day' : 'days'}
+					<div class="pt-4 sm:pt-0 sm:pl-6">
+						<dt class="text-xs text-muted-foreground">Current streak</dt>
+						<dd class="mt-1 text-2xl font-semibold tracking-tight tabular-nums">
+							{state.data.streak}
+							{state.data.streak === 1 ? 'day' : 'days'}
 						</dd>
 					</div>
 				{/if}
 			</dl>
 
 			{#if state.data.languages.length}
-				<div class="mt-6 flex flex-col gap-3">
-					<h2 class="text-sm font-medium">Top languages</h2>
+				<div class="mt-6 flex flex-col gap-3 border-t border-border pt-5">
+					<h3 class="text-xs font-medium text-muted-foreground">Top languages</h3>
 					<ul class="flex flex-col gap-3">
-						{#each state.data.languages as language (language.name)}
+						{#each state.data.languages.slice(0, 8) as language (language.name)}
 							<li class="flex flex-col gap-1.5">
 								<div class="flex items-center justify-between gap-4 text-sm">
 									<span class="truncate font-medium">{language.name}</span>
-									<span class="shrink-0 text-muted-foreground tabular-nums">
+									<span class="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
 										{formatDuration(language.total_seconds)} · {Math.round(language.percent)}%
 									</span>
 								</div>
 								<div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
 									<div
-										class="h-full rounded-full bg-primary"
+										class="h-full rounded-full bg-primary transition-[width] duration-300"
 										style={`width: ${Math.min(100, Math.max(0, language.percent))}%`}
 									></div>
 								</div>
@@ -133,5 +143,5 @@
 				</div>
 			{/if}
 		{/if}
-	</Card.Content>
-</Card.Root>
+	</div>
+</section>

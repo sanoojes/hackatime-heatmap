@@ -1,0 +1,42 @@
+#:schema https://dystroy.org/bacon/.bacon.schema.json
+
+# Bacon configuration for hackatime-heatmap Rust backend.
+# Docs: https://dystroy.org/bacon/config/
+
+default_job = "check-all"
+watch = ["src", "Cargo.toml", "Cargo.lock", "build.rs"]
+
+[jobs.check-all]
+command = ["cargo", "check", "--all-targets", "--locked"]
+need_stdout = false
+
+[jobs.clippy]
+command = ["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"]
+need_stdout = false
+
+[jobs.test]
+command = ["cargo", "test", "--locked"]
+need_stdout = true
+
+[jobs.fmt-check]
+command = ["cargo", "fmt", "--all", "--", "--check"]
+need_stdout = false
+
+[jobs.run-long]
+command = ["cargo", "run", "--locked"]
+need_stdout = true
+allow_warnings = true
+background = false
+on_change_strategy = "kill_then_restart"
+scroll_anchor = "auto"
+
+[jobs.doc]
+command = ["cargo", "doc", "--no-deps", "--locked"]
+need_stdout = false
+
+[keybindings]
+k = "job:check-all"
+c = "job:clippy"
+t = "job:test"
+f = "job:fmt-check"
+r = "job:run-long"

@@ -28,10 +28,7 @@ impl Grid {
     #[inline]
     #[must_use]
     pub fn is_inside_large(&self, m: i32, x: i32, y: i32) -> bool {
-        x >= -m
-            && y >= -m
-            && x < (self.width as i32 + m)
-            && y < (self.height as i32 + m)
+        x >= -m && y >= -m && x < (self.width as i32 + m) && y < (self.height as i32 + m)
     }
 
     #[inline]

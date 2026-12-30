@@ -106,8 +106,16 @@ pub fn create_snake_svg(
     dark_palette: Option<&Palette>,
     options: &DrawOptions,
 ) -> String {
-    let size_cell = options.size_cell.max(1.0);
-    let size_dot = options.size_dot.clamp(0.5, size_cell);
+    let size_cell = if options.size_cell.is_finite() {
+        options.size_cell.max(1.0)
+    } else {
+        14.0
+    };
+    let size_dot = if options.size_dot.is_finite() {
+        options.size_dot.clamp(0.5, size_cell)
+    } else {
+        (size_cell * 0.75).max(0.5)
+    };
     let step_duration_ms = options.step_duration_ms.max(1);
     let color_snake = sanitize_css_color(&options.color_snake);
 
@@ -144,7 +152,7 @@ pub fn create_snake_svg(
         }
     }
 
-    let duration_ms = step_duration_ms * total_steps as u64;
+    let duration_ms = step_duration_ms.saturating_mul(total_steps as u64);
     let width = (grid0.width as f32 + 2.0) * size_cell;
     let height = (grid0.height as f32 + 5.0) * size_cell;
 

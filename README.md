@@ -42,17 +42,40 @@ Or the simple version:
 <img alt="Hackatime activity heatmap." title="Click to view detailed data for each day!" src="https://hackatime-heatmap-preview.sanooj.uk/snake?id=YOUR_ID">
 ```
 
+## Local Development
+
+The workspace uses **Turborepo** to orchestrate tasks and **Bacon** for Rust
+watching and auto-restarting (without Turborepo's experimental Cargo workspace).
+
+- `bun run dev` — starts the SvelteKit frontend (`vite dev`) and the Rust API
+  (`bacon --headless run-long`) together via `turbo`.
+- `bun run dev:bacon` — opens Bacon's interactive TUI for the Rust backend
+  (shortcuts: `k` check, `c` clippy, `t` test, `f` fmt check, `r` run-long).
+- `bun run lint` — runs `oxlint`, `svelte-check`, and `cargo clippy -- -D warnings`
+  in parallel via `turbo`.
+- `bun run test` — runs `cargo test --locked` via `turbo`.
+- `bun run format` / `bun run format:check` — formats or checks JS/TS/Svelte
+  (`oxfmt`) and Rust (`cargo fmt`).
+- `bun run build` — builds the static frontend and the release Rust binary.
+
 ## Configuration
 
 When building the static frontend separately from the backend, set
 `VITE_API_ORIGIN` to the backend's public origin. Without it, browser requests
 use the current origin in production and `http://localhost:8282` in development.
 
-Heatmap and snake rendering requests are limited to 60 requests per minute per
-client IP per backend instance. If the service runs behind a reverse proxy, set
-`TRUST_PROXY_HEADERS=true` only when that proxy sets `X-Forwarded-For` with the
-client address as the final entry. The backend ignores forwarded headers by
-default.
+Set `PORT` to override the backend listening port (default: `8282`).
+
+Rate limiting is expected at the edge (for example, a Cloudflare Rate Limiting
+rule). The backend focuses on single-flight request coalescing and bounded
+concurrency: concurrent requests for the same uncached user date range, heatmap
+SVG, snake SVG, or PNG share a single upstream fetch and off-thread render, and
+all results are cached in memory with byte-weighted caps.
+
+If you log or inspect client IPs behind Cloudflare, prefer `CF-Connecting-IP`
+over `X-Forwarded-For` and protect the origin with Cloudflare Tunnel or
+Authenticated Origin Pulls (mTLS) so direct public traffic cannot spoof visitor
+IP headers.
 
 All the parameters that can be adjusted are:
 

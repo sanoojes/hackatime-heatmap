@@ -161,9 +161,7 @@ fn split_span_across_days(
     let mut remaining = duration;
     let mut days_processed = 0i64;
 
-    while current.date_naive() < end_date
-        && remaining > 0.0
-        && days_processed < MAX_SPAN_SPLIT_DAYS
+    while current.date_naive() < end_date && remaining > 0.0 && days_processed < MAX_SPAN_SPLIT_DAYS
     {
         days_processed += 1;
         let next_midnight = match create_timezone_date(tz, &current.date_naive(), 23, 59, 59) {
