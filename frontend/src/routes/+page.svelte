@@ -7,6 +7,7 @@
 		createForm,
 		Field as FormField,
 		Form,
+		getDeepErrorEntries,
 		getInput,
 		isValid,
 		reset,
@@ -43,7 +44,6 @@
 		HeatmapSettingsSchema,
 		RangesObjectSchema,
 		SNAKE_DEFAULT_CELL_SIZE,
-		extractValidationErrors,
 		type FixedTheme,
 		type GraphType,
 		type HeatmapSettingsInput,
@@ -51,6 +51,7 @@
 		type OutputFormat,
 		type Palette,
 		type ThemeMode,
+		type ValidationErrorItem,
 		type YearMode
 	} from '#lib/schemas/heatmap-settings.js';
 	import IconAdjustmentsHorizontal from '@tabler/icons-svelte/icons/adjustments-horizontal';
@@ -65,10 +66,10 @@
 	type PageTheme = 'light' | 'dark';
 	type PreviewStatus = 'invalid' | 'debouncing' | 'loading' | 'ready' | 'error';
 	type PreviewSlot =
-		| { status: 'idle'; url: ''; lastUrl: string }
-		| { status: 'loading'; url: string; lastUrl: string; revision: number }
-		| { status: 'ready'; url: string; lastUrl: string }
-		| { status: 'error'; url: string; lastUrl: string };
+		| { status: 'idle'; url: ''; lastUrl: string; lastRevision: number }
+		| { status: 'loading'; url: string; lastUrl: string; lastRevision: number; revision: number }
+		| { status: 'ready'; url: string; lastUrl: string; lastRevision: number }
+		| { status: 'error'; url: string; lastUrl: string; lastRevision: number };
 	type SelectOption = { value: string; label: string };
 	type InputOptions = {
 		type?: HTMLInputTypeAttribute;
@@ -245,22 +246,48 @@
 
 	let values = $derived(getInput(settingsForm));
 	let isDefault = $derived(matchesDefaults(values, { ...schemaDefaults, id: DEFAULT_SAMPLE_ID }));
-	let parsedSettings = $derived(v.safeParse(HeatmapSettingsSchema, values));
-	let validSettings = $derived(parsedSettings.success ? parsedSettings.output : null);
-	let formErrors = $derived(
-		parsedSettings.success ? [] : extractValidationErrors(parsedSettings.issues, BUILDER_FIELD_META)
-	);
+	let formErrors = $derived.by<ValidationErrorItem[]>(() => {
+		const seen = new Set<string>();
+		const items: ValidationErrorItem[] = [];
+		for (const entry of getDeepErrorEntries(settingsForm)) {
+			const path = entry.path.map(String).join('.');
+			if (seen.has(path)) continue;
+			seen.add(path);
+			const meta = BUILDER_FIELD_META[path];
+			items.push({
+				key: path || entry.errors[0],
+				label: meta?.label ?? 'Setting',
+				elementId: meta?.id,
+				message: entry.errors[0]
+			});
+		}
+		return items;
+	});
+	let validSettings = $derived.by(() => {
+		if (formErrors.length > 0) return null;
+		const parsed = v.safeParse(HeatmapSettingsSchema, values);
+		return parsed.success ? parsed.output : null;
+	});
 	let advancedErrorCount = $derived(
 		formErrors.filter((error) => ADVANCED_ERROR_KEYS.has(error.key)).length
 	);
 
-	let preview = $state.raw<PreviewSlot>({ status: 'idle', url: '', lastUrl: '' });
+	let preview = $state.raw<PreviewSlot>({ status: 'idle', url: '', lastUrl: '', lastRevision: 0 });
 
 	// Non-reactive bookkeeping variables.
 	const loadedUrls = new Set<string>();
 	let previewRevision = 0;
 	let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 	let hasRequestedInitial = false;
+	let activePrefetch: { url: string; img: HTMLImageElement; controller: AbortController } | null =
+		null;
+
+	function cancelPrefetch() {
+		if (!activePrefetch) return;
+		activePrefetch.controller.abort();
+		activePrefetch.img.src = '';
+		activePrefetch = null;
+	}
 
 	function rememberLoaded(url: string) {
 		if (loadedUrls.size >= MAX_LOADED_CACHE) {
@@ -444,24 +471,56 @@
 
 	function prefetchOppositeTheme(settings: HeatmapSettingsOutput, loadedTheme: PageTheme) {
 		if (settings.themeMode !== 'adaptive') return;
+		const saveData = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
+			?.saveData;
+		if (saveData) return;
+
 		const otherTheme: PageTheme = loadedTheme === 'dark' ? 'light' : 'dark';
 		const otherUrl = buildApiUrl(settings, resolveTheme(settings, otherTheme));
-		if (loadedUrls.has(otherUrl)) return;
+		if (loadedUrls.has(otherUrl) || activePrefetch?.url === otherUrl) return;
+
+		cancelPrefetch();
+		const controller = new AbortController();
 		const img = new Image();
-		img.addEventListener('load', () => rememberLoaded(otherUrl), { once: true });
+		img.decoding = 'async';
+		activePrefetch = { url: otherUrl, img, controller };
+		img.addEventListener(
+			'load',
+			() => {
+				if (activePrefetch?.url !== otherUrl) return;
+				rememberLoaded(otherUrl);
+				activePrefetch = null;
+			},
+			{ once: true, signal: controller.signal }
+		);
+		img.addEventListener(
+			'error',
+			() => {
+				if (activePrefetch?.url !== otherUrl) return;
+				activePrefetch = null;
+			},
+			{ once: true, signal: controller.signal }
+		);
 		img.src = otherUrl;
 	}
 
 	function startFetch(url: string, force = false) {
+		cancelPrefetch();
 		if (!force && loadedUrls.has(url)) {
-			preview = { status: 'ready', url, lastUrl: url };
+			preview = { status: 'ready', url, lastUrl: url, lastRevision: preview.lastRevision };
 			return;
 		}
 		if (!force && preview.url === url && preview.status === 'loading') return;
 
 		if (force) loadedUrls.delete(url);
 		previewRevision += 1;
-		preview = { status: 'loading', url, lastUrl: preview.lastUrl, revision: previewRevision };
+		preview = {
+			status: 'loading',
+			url,
+			lastUrl: preview.lastUrl,
+			lastRevision: preview.lastRevision,
+			revision: previewRevision
+		};
 	}
 
 	function switchPreviewTheme(next: PageTheme) {
@@ -481,7 +540,12 @@
 		if (loadedUrls.has(url)) {
 			clearTimeout(debounceTimer);
 			if (untrack(() => preview.url !== url || preview.status !== 'ready')) {
-				preview = { status: 'ready', url, lastUrl: url };
+				preview = {
+					status: 'ready',
+					url,
+					lastUrl: url,
+					lastRevision: untrack(() => preview.lastRevision)
+				};
 			}
 			syncShareUrl(nextSearch);
 			return;
@@ -498,12 +562,23 @@
 		const delay = hasRequestedInitial ? 280 : 0;
 		hasRequestedInitial = true;
 
+		if (delay === 0) {
+			untrack(() => {
+				startFetch(url);
+				syncShareUrl(nextSearch);
+			});
+			return () => cancelPrefetch();
+		}
+
 		debounceTimer = setTimeout(() => {
 			startFetch(url);
 			syncShareUrl(nextSearch);
 		}, delay);
 
-		return () => clearTimeout(debounceTimer);
+		return () => {
+			clearTimeout(debounceTimer);
+			cancelPrefetch();
+		};
 	});
 
 	function ensureValidField(path: ResettableField, fallback: string) {
@@ -564,7 +639,7 @@
 		if (preview.status !== 'loading' || preview.url !== url || preview.revision !== revision)
 			return;
 		rememberLoaded(url);
-		preview = { status: 'ready', url, lastUrl: url };
+		preview = { status: 'ready', url, lastUrl: url, lastRevision: revision };
 		if (validSettings && currentPreviewUrl === url) {
 			prefetchOppositeTheme(validSettings, previewTheme);
 		}
@@ -573,7 +648,12 @@
 	function imageFailed(url: string, revision: number) {
 		if (preview.status !== 'loading' || preview.url !== url || preview.revision !== revision)
 			return;
-		preview = { status: 'error', url, lastUrl: preview.lastUrl };
+		preview = {
+			status: 'error',
+			url,
+			lastUrl: preview.lastUrl,
+			lastRevision: preview.lastRevision
+		};
 	}
 
 	const canonicalUrl = $derived(new URL('/', page.url.origin).toString());
@@ -590,19 +670,6 @@
 		offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' }
 	});
 </script>
-
-{#snippet preloadImage(url: string, revision: number)}
-	{#key revision}
-		<img
-			src={url}
-			alt=""
-			aria-hidden="true"
-			class="hidden"
-			onload={() => imageLoaded(url, revision)}
-			onerror={() => imageFailed(url, revision)}
-		/>
-	{/key}
-{/snippet}
 
 {#snippet inputControl(
 	id: string,
@@ -1264,6 +1331,11 @@
 				graphType={activeGraphType}
 				paletteVisual={activePaletteVisual}
 				imageUrl={preview.status === 'ready' ? preview.url : preview.lastUrl}
+				imageRevision={preview.lastRevision}
+				pendingImageUrl={preview.status === 'loading' && validSettings ? preview.url : ''}
+				pendingRevision={preview.status === 'loading' ? preview.revision : 0}
+				onPendingLoad={imageLoaded}
+				onPendingError={imageFailed}
 				alt={activeGraphType === 'snake'
 					? 'Animated coding activity snake preview'
 					: 'Coding activity heatmap preview'}
@@ -1284,10 +1356,6 @@
 					<ValidationErrorList errors={formErrors} onFocus={focusField} />
 				{/if}
 			</ActivityPreview>
-
-			{#if preview.status === 'loading' && validSettings}
-				{@render preloadImage(preview.url, preview.revision)}
-			{/if}
 
 			<div class="flex flex-wrap items-center gap-2">
 				{#if isReady}
