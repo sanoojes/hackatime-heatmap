@@ -96,6 +96,23 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_UPSTREAM_BODY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PNG_PIXELS: u64 = 16_000_000;
 const STATIC_DIR_ENV: &str = "STATIC_DIR";
+const FONT_PATH_ENV: &str = "FONT_PATH";
+const FALLBACK_FONT_PATHS: &[&str] = &[
+    // Alpine (Dockerfile installs font-dejavu)
+    "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/ttf-dejavu/DejaVuSans.ttf",
+    // Arch / Manjaro
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    // Debian / Ubuntu
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    // Fedora / RHEL / Arch alternatives
+    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+];
 
 #[derive(OpenApi)]
 #[openapi(
@@ -112,9 +129,69 @@ const STATIC_DIR_ENV: &str = "STATIC_DIR";
 )]
 struct ApiDoc;
 
+fn load_font_bytes(env_font_path: Option<&str>, candidates: &[&str]) -> Option<(PathBuf, Vec<u8>)> {
+    if let Some(raw) = env_font_path {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            match std::fs::read(&path) {
+                Ok(bytes) => return Some((path, bytes)),
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "{} could not be read; trying default font candidates",
+                        FONT_PATH_ENV
+                    );
+                }
+            }
+        }
+    }
+
+    for candidate in candidates {
+        let path = PathBuf::from(candidate);
+        if let Ok(bytes) = std::fs::read(&path) {
+            return Some((path, bytes));
+        }
+    }
+
+    None
+}
+
+fn configure_fonts(
+    options: &mut resvg::usvg::Options<'_>,
+    env_font_path: Option<&str>,
+    candidates: &[&str],
+) -> bool {
+    if let Some((path, bytes)) = load_font_bytes(env_font_path, candidates) {
+        let fontdb = options.fontdb_mut();
+        fontdb.load_font_data(bytes);
+        let family = fontdb
+            .faces()
+            .next()
+            .and_then(|face| face.families.first())
+            .map(|(family, _)| family.clone());
+        if let Some(family) = family {
+            fontdb.set_sans_serif_family(&family);
+            options.font_family = family;
+            tracing::info!(path = %path.display(), "Loaded single font into memory");
+            return true;
+        }
+        tracing::warn!(
+            path = %path.display(),
+            "Loaded font file contained no usable faces; falling back to system fonts"
+        );
+    }
+
+    tracing::warn!("No candidate font file found; falling back to system fonts");
+    options.fontdb_mut().load_system_fonts();
+    false
+}
+
 static SVG_OPTIONS: LazyLock<resvg::usvg::Options<'static>> = LazyLock::new(|| {
     let mut options = resvg::usvg::Options::default();
-    options.fontdb_mut().load_system_fonts();
+    let env_font_path = std::env::var(FONT_PATH_ENV).ok();
+    configure_fonts(&mut options, env_font_path.as_deref(), FALLBACK_FONT_PATHS);
     options
 });
 
@@ -2022,5 +2099,53 @@ mod tests {
                 .unwrap();
         drop(permit);
         assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn load_font_bytes_handles_env_override_and_missing_paths() {
+        let missing = "/nonexistent/hackatime-heatmap-missing-font.ttf";
+        assert!(load_font_bytes(Some(missing), &[missing]).is_none());
+        assert!(load_font_bytes(Some("   "), &[missing]).is_none());
+        assert!(load_font_bytes(None, &[]).is_none());
+
+        if let Some(existing) = FALLBACK_FONT_PATHS.iter().find(|p| Path::new(p).is_file()) {
+            let (path, bytes) = load_font_bytes(Some(missing), &[*existing]).unwrap();
+            assert_eq!(path, PathBuf::from(existing));
+            assert!(!bytes.is_empty());
+
+            let (env_path, env_bytes) = load_font_bytes(Some(existing), &[]).unwrap();
+            assert_eq!(env_path, PathBuf::from(existing));
+            assert!(!env_bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn configure_fonts_loads_single_face_and_renders_visible_labels() {
+        let mut options = resvg::usvg::Options::default();
+        let loaded_single = configure_fonts(&mut options, None, FALLBACK_FONT_PATHS);
+        if FALLBACK_FONT_PATHS.iter().any(|p| Path::new(p).is_file()) {
+            assert!(loaded_single);
+            assert_eq!(options.fontdb.len(), 1);
+        }
+
+        let dates = generate_date_range(
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 1, 31).unwrap(),
+        );
+        let buckets = DayBuckets::new();
+        let labeled_svg = create_svg_document(
+            &dates,
+            &buckets,
+            &[70, 30, 10],
+            &SvgParams {
+                labels: true,
+                ..SvgParams::default()
+            },
+        );
+        let png = svg_to_png(&labeled_svg).unwrap();
+        assert!(png.len() > 100);
+        let pixmap = resvg::tiny_skia::Pixmap::decode_png(&png).unwrap();
+        let visible_pixels = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
+        assert!(visible_pixels > 0);
     }
 }
