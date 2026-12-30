@@ -140,13 +140,15 @@ pub fn write_cell_label_xml(out: &mut String, date: &chrono::NaiveDate, seconds:
 }
 
 pub fn validate_ranges(ranges_str: &str) -> Result<[u32; 3], String> {
-    let parts: Vec<&str> = ranges_str.split(',').collect();
-    if parts.len() != 3 {
+    let mut parts = ranges_str.split(',');
+    let (Some(p0), Some(p1), Some(p2), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return Err("Invalid ranges parameter, must be three comma-separated integers".to_string());
-    }
+    };
 
     let mut ranges = [0u32; 3];
-    for (slot, part) in ranges.iter_mut().zip(parts) {
+    for (slot, part) in ranges.iter_mut().zip([p0, p1, p2]) {
         let value = part.trim().parse::<u32>().map_err(|_| {
             "Invalid ranges parameter, must be three comma-separated integers".to_string()
         })?;
