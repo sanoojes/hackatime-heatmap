@@ -9,13 +9,15 @@ const SVG_CSP: HeaderValue =
 const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
     HeaderName::from_static("cross-origin-resource-policy");
 
-pub fn build_headers(content_type: &str) -> HeaderMap {
+pub fn build_headers(content_type: &str, vary_user_agent: bool) -> HeaderMap {
     let mut headers = HeaderMap::new();
     let content_type_value = HeaderValue::from_str(content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     headers.insert(header::CONTENT_TYPE, content_type_value);
     headers.insert(header::CACHE_CONTROL, CACHE_HEADER);
-    headers.insert(header::VARY, HeaderValue::from_static("User-Agent"));
+    if vary_user_agent {
+        headers.insert(header::VARY, HeaderValue::from_static("User-Agent"));
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

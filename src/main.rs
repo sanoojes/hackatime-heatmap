@@ -10,7 +10,7 @@ use axum::http::{HeaderMap as AxumHeaderMap, HeaderValue, Method, StatusCode, he
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
-use axum::{Json, Router, ServiceExt};
+use axum::{Router, ServiceExt};
 
 use chrono::{DateTime, Datelike, NaiveDate};
 use chrono_tz::Tz;
@@ -90,7 +90,9 @@ const IMMUTABLE_CACHE_HEADER: HeaderValue =
     HeaderValue::from_static("public, max-age=31536000, immutable");
 const STATIC_CACHE_HEADER: HeaderValue = HeaderValue::from_static("public, max-age=3600");
 
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_UPSTREAM_BODY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PNG_PIXELS: u64 = 16_000_000;
 const STATIC_DIR_ENV: &str = "STATIC_DIR";
@@ -119,18 +121,58 @@ static SVG_OPTIONS: LazyLock<resvg::usvg::Options<'static>> = LazyLock::new(|| {
 #[derive(Clone)]
 struct CachedIndex {
     body: Bytes,
+    gzip: Option<Bytes>,
+    br: Option<Bytes>,
     etag: HeaderValue,
+    etag_gzip: HeaderValue,
+    etag_br: HeaderValue,
+}
+
+fn format_etag(hash: u64, suffix: &str) -> HeaderValue {
+    let etag_str = format!("\"{hash:016x}{suffix}\"");
+    HeaderValue::from_str(&etag_str).unwrap_or_else(|_| HeaderValue::from_static("\"0\""))
 }
 
 impl CachedIndex {
-    fn from_bytes(body: Bytes) -> Self {
+    fn from_bytes(body: Bytes, gzip: Option<Bytes>, br: Option<Bytes>) -> Self {
         let mut hasher = DefaultHasher::new();
         body.hash(&mut hasher);
-        let etag_str = format!("\"{:016x}\"", hasher.finish());
-        let etag =
-            HeaderValue::from_str(&etag_str).unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
-        Self { body, etag }
+        let hash = hasher.finish();
+        Self {
+            body,
+            gzip,
+            br,
+            etag: format_etag(hash, ""),
+            etag_gzip: format_etag(hash, "-gz"),
+            etag_br: format_etag(hash, "-br"),
+        }
     }
+}
+
+fn accepts_encoding(headers: &AxumHeaderMap, encoding: &str) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|part| {
+            let mut segments = part.trim().split(';');
+            let token = segments.next().map(str::trim).unwrap_or_default();
+            if !token.eq_ignore_ascii_case(encoding) {
+                return false;
+            }
+            for param in segments {
+                let Some((k, v)) = param.split_once('=') else {
+                    continue;
+                };
+                if k.trim().eq_ignore_ascii_case("q")
+                    && let Ok(q) = v.trim().parse::<f32>()
+                {
+                    return q > 0.0;
+                }
+            }
+            true
+        })
 }
 
 fn color_hex(c: Color) -> String {
@@ -195,9 +237,9 @@ enum RenderError {
 struct HeatmapExtraParams {
     /// Deprecated. Redirects to the frontend `/view` page.
     standalone: bool,
-    /// Output format for the heatmap endpoint. Slack user agents force PNG.
+    /// Output format for the heatmap endpoint. When omitted, Slack user agents force PNG.
     #[param(inline)]
-    format: OutputFormat,
+    format: Option<OutputFormat>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default, utoipa::IntoParams)]
@@ -435,15 +477,31 @@ fn insert_html_security_headers(headers: &mut AxumHeaderMap) {
 }
 
 fn serve_index_html(index: &CachedIndex, req_headers: &AxumHeaderMap) -> Response {
+    let (body, etag, content_encoding) = if let Some(br) = &index.br
+        && accepts_encoding(req_headers, "br")
+    {
+        (br.clone(), index.etag_br.clone(), Some("br"))
+    } else if let Some(gz) = &index.gzip
+        && accepts_encoding(req_headers, "gzip")
+    {
+        (gz.clone(), index.etag_gzip.clone(), Some("gzip"))
+    } else {
+        (index.body.clone(), index.etag.clone(), None)
+    };
+
     let mut headers = AxumHeaderMap::new();
-    headers.insert(header::ETAG, index.etag.clone());
+    headers.insert(header::ETAG, etag.clone());
+    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if let Some(enc) = content_encoding {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+    }
     insert_html_security_headers(&mut headers);
 
     let if_none_match = req_headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok());
     if let Some(etag_list) = if_none_match
-        && let Ok(current) = index.etag.to_str()
+        && let Ok(current) = etag.to_str()
         && etag_list
             .split(',')
             .any(|tag| tag.trim() == current || tag.trim() == "*")
@@ -455,7 +513,7 @@ fn serve_index_html(index: &CachedIndex, req_headers: &AxumHeaderMap) -> Respons
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    (StatusCode::OK, headers, index.body.clone()).into_response()
+    (StatusCode::OK, headers, body).into_response()
 }
 
 async fn static_cache_headers(req: Request, next: Next) -> Response {
@@ -774,11 +832,12 @@ async fn get_or_render_png(
         .png_cache
         .try_get_with(params.clone(), async move {
             counter!("heatmap_cache_misses_total", "cache" => "png").increment(1);
-            let _permit = semaphore
+            let permit = semaphore
                 .acquire_owned()
                 .await
                 .map_err(|_| "Render queue closed".to_string())?;
             tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 let svg_str = std::str::from_utf8(&svg)
                     .map_err(|e| format!("Cached SVG is not valid UTF-8: {e}"))?;
                 svg_to_png(svg_str)
@@ -1110,10 +1169,13 @@ async fn make_heatmap_svg(
     let request_start = Instant::now();
     counter!("heatmap_http_requests_total", "type" => "heatmap").increment(1);
 
-    let output_format = if is_slack_user_agent(&headers) {
+    let vary_user_agent = extra.format.is_none();
+    let output_format = if let Some(fmt) = extra.format {
+        fmt
+    } else if is_slack_user_agent(&headers) {
         OutputFormat::Png
     } else {
-        extra.format
+        OutputFormat::Svg
     };
     let content_type = if output_format == OutputFormat::Png {
         "image/png"
@@ -1160,7 +1222,12 @@ async fn make_heatmap_svg(
         counter!("heatmap_cache_hits_total", "cache" => "png").increment(1);
         histogram!("heatmap_http_request_duration_seconds", "status" => "200")
             .record(request_start.elapsed().as_secs_f64());
-        return (StatusCode::OK, build_headers(content_type), png).into_response();
+        return (
+            StatusCode::OK,
+            build_headers(content_type, vary_user_agent),
+            png,
+        )
+            .into_response();
     }
 
     let svg_content = if let Some(cached) = state.response_cache.get(&params).await {
@@ -1188,13 +1255,14 @@ async fn make_heatmap_svg(
                 let day_buckets = get_day_buckets(&state_for_build, user_range, tz)
                     .await
                     .map_err(RenderError::Upstream)?;
-                let _permit = state_for_build
+                let permit = state_for_build
                     .render_semaphore
                     .clone()
                     .acquire_owned()
                     .await
                     .map_err(|_| RenderError::Render("Render queue closed".to_string()))?;
                 tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     let all_dates = generate_date_range(start_date, end_date);
                     Bytes::from(create_svg_document(
                         &all_dates,
@@ -1230,7 +1298,12 @@ async fn make_heatmap_svg(
             Ok(png) => {
                 histogram!("heatmap_http_request_duration_seconds", "status" => "200")
                     .record(request_start.elapsed().as_secs_f64());
-                (StatusCode::OK, build_headers(content_type), png).into_response()
+                return (
+                    StatusCode::OK,
+                    build_headers(content_type, vary_user_agent),
+                    png,
+                )
+                    .into_response();
             }
             Err(e) => internal_error(request_start, "png_render_error", e),
         };
@@ -1238,7 +1311,12 @@ async fn make_heatmap_svg(
 
     histogram!("heatmap_http_request_duration_seconds", "status" => "200")
         .record(request_start.elapsed().as_secs_f64());
-    (StatusCode::OK, build_headers(content_type), svg_content).into_response()
+    (
+        StatusCode::OK,
+        build_headers(content_type, vary_user_agent),
+        svg_content,
+    )
+        .into_response()
 }
 
 /// Animated snake SVG endpoint.
@@ -1312,11 +1390,18 @@ async fn make_snake_svg(
         None => None,
     };
 
+    params.canonicalize_defaults();
+
     if let Some(svg_content) = state.snake_response_cache.get(&params).await {
         counter!("heatmap_cache_hits_total", "cache" => "snake_response").increment(1);
         histogram!("heatmap_http_request_duration_seconds", "status" => "200")
             .record(request_start.elapsed().as_secs_f64());
-        return (StatusCode::OK, build_headers("image/svg+xml"), svg_content).into_response();
+        return (
+            StatusCode::OK,
+            build_headers("image/svg+xml", false),
+            svg_content,
+        )
+            .into_response();
     }
 
     let user_range = UserDateRange {
@@ -1341,13 +1426,14 @@ async fn make_snake_svg(
             let day_buckets = get_day_buckets(&state_for_build, user_range, tz)
                 .await
                 .map_err(RenderError::Upstream)?;
-            let _permit = state_for_build
+            let permit = state_for_build
                 .render_semaphore
                 .clone()
                 .acquire_owned()
                 .await
                 .map_err(|_| RenderError::Render("Render queue closed".to_string()))?;
             tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 let all_dates = generate_date_range(start_date, end_date);
                 Bytes::from(snake::generate_snake_animation_svg(
                     &all_dates,
@@ -1379,7 +1465,12 @@ async fn make_snake_svg(
     histogram!("heatmap_http_request_duration_seconds", "status" => "200")
         .record(request_start.elapsed().as_secs_f64());
 
-    (StatusCode::OK, build_headers("image/svg+xml"), svg_content).into_response()
+    (
+        StatusCode::OK,
+        build_headers("image/svg+xml", false),
+        svg_content,
+    )
+        .into_response()
 }
 
 /// Health check endpoint.
@@ -1441,7 +1532,15 @@ fn resolve_static_dir() -> Option<PathBuf> {
 fn load_index_html(static_dir: &Path) -> Option<CachedIndex> {
     let index_path = static_dir.join("index.html");
     match std::fs::read(&index_path) {
-        Ok(bytes) => Some(CachedIndex::from_bytes(Bytes::from(bytes))),
+        Ok(bytes) => {
+            let gzip = std::fs::read(static_dir.join("index.html.gz"))
+                .ok()
+                .map(Bytes::from);
+            let br = std::fs::read(static_dir.join("index.html.br"))
+                .ok()
+                .map(Bytes::from);
+            Some(CachedIndex::from_bytes(Bytes::from(bytes), gzip, br))
+        }
         Err(err) => {
             tracing::warn!(path = %index_path.display(), error = %err, "Failed to read index.html");
             None
@@ -1495,7 +1594,10 @@ async fn main() {
     }
 
     let http_client = match reqwest::Client::builder()
-        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .timeout(DEFAULT_UPSTREAM_TIMEOUT)
+        .gzip(true)
+        .brotli(true)
         .redirect(reqwest::redirect::Policy::none())
         .build()
     {
@@ -1554,7 +1656,13 @@ async fn main() {
         .routes(routes!(make_snake_svg))
         .split_for_parts();
 
-    let openapi_json = Arc::new(openapi.clone());
+    let openapi_json = match serde_json::to_vec(&openapi) {
+        Ok(bytes) => Bytes::from(bytes),
+        Err(err) => {
+            tracing::error!("Failed to serialize OpenAPI document: {}", err);
+            return;
+        }
+    };
     let cors = CorsLayer::new().allow_origin(Any).allow_methods([
         Method::GET,
         Method::HEAD,
@@ -1567,7 +1675,15 @@ async fn main() {
             "/api-docs/openapi.json",
             get(move || {
                 let openapi_json = openapi_json.clone();
-                async move { Json((*openapi_json).clone()) }
+                async move {
+                    (
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json"),
+                        )],
+                        openapi_json,
+                    )
+                }
             }),
         )
         .with_state(state);
@@ -1702,5 +1818,209 @@ mod tests {
         assert!(validate_ranges("101,30,10").is_err());
         assert!(validate_ranges("70,30,0").is_err());
         assert!(validate_ranges("70,30").is_err());
+    }
+
+    #[test]
+    fn build_headers_sets_vary_only_for_auto_format() {
+        let auto_svg = build_headers("image/svg+xml", true);
+        assert_eq!(
+            auto_svg.get(header::VARY).and_then(|v| v.to_str().ok()),
+            Some("User-Agent")
+        );
+
+        let explicit_svg = build_headers("image/svg+xml", false);
+        assert!(explicit_svg.get(header::VARY).is_none());
+
+        let explicit_png = build_headers("image/png", false);
+        assert!(explicit_png.get(header::VARY).is_none());
+
+        let snake_svg = build_headers("image/svg+xml", false);
+        assert!(snake_svg.get(header::VARY).is_none());
+    }
+
+    #[test]
+    fn snake_params_canonicalize_defaults_merges_equivalent_keys() {
+        let mut omitted = snake::SnakeParams {
+            id: Some("263".to_string()),
+            ..Default::default()
+        };
+        let mut explicit = snake::SnakeParams {
+            id: Some("263".to_string()),
+            cell_size: Some(snake::DEFAULT_SNAKE_CELL_SIZE),
+            dot_size: None,
+            speed: Some(snake::DEFAULT_SNAKE_SPEED_MS),
+            snake_color: Some("#7C3AED".to_string()),
+            ..Default::default()
+        };
+
+        omitted.canonicalize_defaults();
+        explicit.canonicalize_defaults();
+
+        assert_eq!(omitted, explicit);
+        assert_eq!(omitted.cell_size, Some(snake::DEFAULT_SNAKE_CELL_SIZE));
+        assert_eq!(omitted.speed, Some(snake::DEFAULT_SNAKE_SPEED_MS));
+        assert_eq!(
+            omitted.snake_color.as_deref(),
+            Some(snake::DEFAULT_SNAKE_COLOR)
+        );
+
+        // dot_size larger than cell_size canonicalizes to cell_size.
+        let mut clamped_a = snake::SnakeParams {
+            id: Some("263".to_string()),
+            cell_size: Some(14),
+            dot_size: Some(40),
+            ..Default::default()
+        };
+        let mut clamped_b = snake::SnakeParams {
+            id: Some("263".to_string()),
+            cell_size: Some(14),
+            dot_size: Some(14),
+            ..Default::default()
+        };
+        clamped_a.canonicalize_defaults();
+        clamped_b.canonicalize_defaults();
+        assert_eq!(clamped_a, clamped_b);
+
+        // When cell_size * 0.75 is an integer (e.g. 12 * 0.75 = 9), omitted matches explicit.
+        let mut exact_dot_omitted = snake::SnakeParams {
+            id: Some("263".to_string()),
+            cell_size: Some(12),
+            dot_size: None,
+            ..Default::default()
+        };
+        let mut exact_dot_explicit = snake::SnakeParams {
+            id: Some("263".to_string()),
+            cell_size: Some(12),
+            dot_size: Some(9),
+            ..Default::default()
+        };
+        exact_dot_omitted.canonicalize_defaults();
+        exact_dot_explicit.canonicalize_defaults();
+        assert_eq!(exact_dot_omitted, exact_dot_explicit);
+
+        // When cell_size * 0.75 is fractional (14 * 0.75 = 10.5), None stays distinct from Some(10).
+        let mut frac_dot_explicit = snake::SnakeParams {
+            id: Some("263".to_string()),
+            cell_size: Some(14),
+            dot_size: Some(10),
+            ..Default::default()
+        };
+        frac_dot_explicit.canonicalize_defaults();
+        assert_ne!(omitted, frac_dot_explicit);
+    }
+
+    #[test]
+    fn serve_index_html_selects_precompressed_variants_and_etags() {
+        let index = CachedIndex::from_bytes(
+            Bytes::from_static(b"<html>raw</html>"),
+            Some(Bytes::from_static(b"gzip-bytes")),
+            Some(Bytes::from_static(b"br-bytes")),
+        );
+
+        let mut br_req = AxumHeaderMap::new();
+        br_req.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate, br"),
+        );
+        let br_resp = serve_index_html(&index, &br_req);
+        assert_eq!(br_resp.status(), StatusCode::OK);
+        assert_eq!(
+            br_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("br")
+        );
+        assert_eq!(
+            br_resp
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        let br_etag = br_resp.headers().get(header::ETAG).unwrap().clone();
+        assert_eq!(br_etag, index.etag_br);
+
+        let mut gz_req = AxumHeaderMap::new();
+        gz_req.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, br;q=0"),
+        );
+        let gz_resp = serve_index_html(&index, &gz_req);
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            gz_resp.headers().get(header::ETAG).unwrap(),
+            &index.etag_gzip
+        );
+
+        let raw_req = AxumHeaderMap::new();
+        let raw_resp = serve_index_html(&index, &raw_req);
+        assert!(raw_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(raw_resp.headers().get(header::ETAG).unwrap(), &index.etag);
+
+        // Matching ETag returns 304 Not Modified.
+        let mut not_mod_req = br_req;
+        not_mod_req.insert(header::IF_NONE_MATCH, br_etag);
+        let not_mod_resp = serve_index_html(&index, &not_mod_req);
+        assert_eq!(not_mod_resp.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            not_mod_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("br")
+        );
+    }
+
+    #[tokio::test]
+    async fn render_permit_stays_held_after_future_is_dropped() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let sem_for_task = semaphore.clone();
+        let fut = async move {
+            let permit = sem_for_task.acquire_owned().await.unwrap();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                let _ = done_tx.send(());
+            })
+            .await
+            .unwrap();
+        };
+
+        // Simulate request timeout dropping the outer future once spawn_blocking has started.
+        let mut timed = Box::pin(fut);
+        tokio::select! {
+            _ = &mut timed => panic!("task should still be blocked"),
+            _ = started_rx => {}
+        }
+        drop(timed);
+
+        assert_eq!(
+            semaphore.available_permits(),
+            0,
+            "permit must remain held while blocking render task is still running"
+        );
+
+        release_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+        // Give the blocking thread a brief moment to drop the permit after sending done_tx.
+        let permit =
+            tokio::time::timeout(Duration::from_secs(2), semaphore.clone().acquire_owned())
+                .await
+                .expect("permit should be released once blocking task finishes")
+                .unwrap();
+        drop(permit);
+        assert_eq!(semaphore.available_permits(), 1);
     }
 }
