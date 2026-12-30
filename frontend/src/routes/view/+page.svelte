@@ -86,10 +86,16 @@
 	});
 	let shareUrl = $derived(page.url.href);
 
-	let imageState = $state<{ url: string; status: ImageStatus; lastUrl: string }>({
+	let imageState = $state<{
+		url: string;
+		status: ImageStatus;
+		lastUrl: string;
+		lastRevision: number;
+	}>({
 		url: '',
 		status: 'loading',
-		lastUrl: ''
+		lastUrl: '',
+		lastRevision: 0
 	});
 	let imageRevision = $state(0);
 
@@ -97,15 +103,45 @@
 		const nextUrl = imageUrl;
 		if (!nextUrl) return;
 		if (imageState.url === nextUrl && imageState.status === 'ready') return;
-		imageState = { url: nextUrl, status: 'loading', lastUrl: imageState.lastUrl };
+		imageState = {
+			url: nextUrl,
+			status: 'loading',
+			lastUrl: imageState.lastUrl,
+			lastRevision: imageState.lastRevision
+		};
 	});
 
 	function retryImage() {
 		if (!imageUrl) return;
 		imageRevision += 1;
-		imageState = { url: imageUrl, status: 'loading', lastUrl: imageState.lastUrl };
+		imageState = {
+			url: imageUrl,
+			status: 'loading',
+			lastUrl: imageState.lastUrl,
+			lastRevision: imageState.lastRevision
+		};
 	}
 
+	function handleImageLoad(url: string, revision: number) {
+		if (imageState.status !== 'loading' || imageState.url !== url || imageRevision !== revision) {
+			return;
+		}
+		imageState = { url, status: 'ready', lastUrl: url, lastRevision: revision };
+	}
+
+	function handleImageError(url: string, revision: number) {
+		if (imageState.status !== 'loading' || imageState.url !== url || imageRevision !== revision) {
+			return;
+		}
+		imageState = {
+			url,
+			status: 'error',
+			lastUrl: imageState.lastUrl,
+			lastRevision: imageState.lastRevision
+		};
+	}
+
+	const STATS_TIMEOUT_MS = 12_000;
 	let statsState = $state.raw<StatsState>({ status: 'idle' });
 	let statsRetryCount = $state(0);
 
@@ -118,9 +154,10 @@
 		}
 
 		const controller = new AbortController();
+		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(STATS_TIMEOUT_MS)]);
 		statsState = { status: 'loading' };
 
-		fetch(url, { signal: controller.signal })
+		fetch(url, { signal })
 			.then(async (response) => {
 				if (response.status === 404) {
 					statsState = {
@@ -169,6 +206,15 @@
 				};
 			})
 			.catch((error: unknown) => {
+				if (controller.signal.aborted) return;
+				if (error instanceof DOMException && error.name === 'TimeoutError') {
+					statsState = {
+						status: 'error',
+						message: 'Hackatime’s public stats API timed out.',
+						retryable: true
+					};
+					return;
+				}
 				if (error instanceof DOMException && error.name === 'AbortError') return;
 				statsState = {
 					status: 'error',
@@ -294,6 +340,11 @@
 			graphType={validParams.graphType}
 			{paletteVisual}
 			imageUrl={imageState.status === 'ready' ? imageState.url : imageState.lastUrl}
+			imageRevision={imageState.lastRevision}
+			pendingImageUrl={imageState.status === 'loading' ? imageUrl : ''}
+			pendingRevision={imageRevision}
+			onPendingLoad={handleImageLoad}
+			onPendingError={handleImageError}
 			alt={validParams.graphType === 'snake'
 				? `Animated coding activity snake for ${validParams.id}`
 				: `Coding activity heatmap for ${validParams.id}`}
@@ -302,23 +353,6 @@
 			errorDescription="Check that this Hackatime ID exists and has public stats enabled."
 			onRetry={retryImage}
 		/>
-
-		{#if imageState.status === 'loading' && imageUrl}
-			{#key `${imageUrl}-${imageRevision}`}
-				<img
-					src={imageUrl}
-					alt=""
-					aria-hidden="true"
-					class="hidden"
-					onload={() => {
-						imageState = { url: imageUrl, status: 'ready', lastUrl: imageUrl };
-					}}
-					onerror={() => {
-						imageState = { url: imageUrl, status: 'error', lastUrl: imageState.lastUrl };
-					}}
-				/>
-			{/key}
-		{/if}
 
 		<StatsCard
 			state={statsState}

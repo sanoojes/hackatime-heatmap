@@ -36,21 +36,37 @@ const idSchema = v.pipe(
 	v.notValues(['.', '..'], 'A period-only ID is not valid.')
 );
 
+const MAX_TIMEZONE_CACHE = 128;
+const timezoneValidityCache = new Map<string, boolean>();
+
+function isCanonicalIanaTimezone(timezone: string): boolean {
+	const cached = timezoneValidityCache.get(timezone);
+	if (cached !== undefined) return cached;
+
+	let valid = false;
+	try {
+		const canonical = new Intl.DateTimeFormat('en-US', { timeZone: timezone }).resolvedOptions()
+			.timeZone;
+		valid = canonical === timezone;
+	} catch {
+		valid = false;
+	}
+
+	if (timezoneValidityCache.size >= MAX_TIMEZONE_CACHE) {
+		const oldest = timezoneValidityCache.keys().next().value;
+		if (oldest !== undefined) timezoneValidityCache.delete(oldest);
+	}
+	timezoneValidityCache.set(timezone, valid);
+	return valid;
+}
+
 const timezoneSchema = v.pipe(
 	v.string(),
 	v.trim(),
 	v.minLength(1, 'Enter a timezone.'),
 	v.maxLength(64, 'Timezones can be at most 64 characters.'),
 	v.check((timezone) => !/^[+-]/.test(timezone), 'Enter an IANA timezone, not a UTC offset.'),
-	v.check((timezone) => {
-		try {
-			const canonical = new Intl.DateTimeFormat('en-US', { timeZone: timezone }).resolvedOptions()
-				.timeZone;
-			return canonical === timezone;
-		} catch {
-			return false;
-		}
-	}, 'Enter a valid IANA timezone, such as Europe/London.')
+	v.check(isCanonicalIanaTimezone, 'Enter a valid IANA timezone, such as Europe/London.')
 );
 
 const integerStringRange = (minimum: number, maximum: number, label: string) =>

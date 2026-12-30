@@ -17,6 +17,9 @@
 		status: PreviewStatus;
 		graphType?: GraphType;
 		imageUrl?: string;
+		imageRevision?: number;
+		pendingImageUrl?: string;
+		pendingRevision?: number;
 		alt: string;
 		paletteVisual?: PaletteVisual;
 		theme?: 'light' | 'dark';
@@ -26,6 +29,8 @@
 		loadingText?: string;
 		errorTitle?: string;
 		errorDescription?: string;
+		onPendingLoad?: (url: string, revision: number) => void;
+		onPendingError?: (url: string, revision: number) => void;
 		onRetry?: () => void;
 		children?: Snippet;
 	}
@@ -34,6 +39,9 @@
 		status,
 		graphType = 'heatmap',
 		imageUrl = '',
+		imageRevision = 0,
+		pendingImageUrl = '',
+		pendingRevision = 0,
 		alt,
 		paletteVisual,
 		theme,
@@ -43,6 +51,8 @@
 		loadingText = 'Updating preview…',
 		errorTitle = 'Preview unavailable',
 		errorDescription = 'The activity image could not be loaded right now.',
+		onPendingLoad,
+		onPendingError,
 		onRetry,
 		children
 	}: Props = $props();
@@ -53,6 +63,36 @@
 	let aspectClass = $derived(graphType === 'snake' ? 'aspect-[55/12]' : 'aspect-[53/7]');
 	let isBusy = $derived(status === 'debouncing' || status === 'loading' || status === 'idle');
 	let hasCachedImage = $derived(Boolean(imageUrl));
+	let pendingKey = $derived(pendingImageUrl ? `${pendingImageUrl}\0${pendingRevision}` : '');
+	let readyKey = $derived(imageUrl ? `${imageUrl}\0${imageRevision}` : '');
+
+	type RenderLayer = {
+		key: string;
+		url: string;
+		revision: number;
+		kind: 'ready' | 'dimmed' | 'pending';
+	};
+
+	let layers = $derived.by<RenderLayer[]>(() => {
+		const list: RenderLayer[] = [];
+		if (imageUrl && (!isBusy || readyKey !== pendingKey)) {
+			list.push({
+				key: readyKey,
+				url: imageUrl,
+				revision: imageRevision,
+				kind: isBusy ? 'dimmed' : 'ready'
+			});
+		}
+		if (isBusy && pendingImageUrl) {
+			list.push({
+				key: pendingKey,
+				url: pendingImageUrl,
+				revision: pendingRevision,
+				kind: 'pending'
+			});
+		}
+		return list;
+	});
 </script>
 
 {#if status === 'invalid'}
@@ -102,22 +142,7 @@
 		style:border-color={resolvedVisual.border}
 		aria-busy={isBusy}
 	>
-		{#if isBusy && hasCachedImage}
-			<img
-				src={imageUrl}
-				{alt}
-				decoding="sync"
-				class="max-h-120 max-w-full object-contain opacity-45 transition-opacity duration-150"
-			/>
-			<div
-				role="status"
-				aria-live="polite"
-				class="pointer-events-none absolute top-3 right-3 inline-flex items-center gap-1.5 rounded-full border border-border bg-background/90 px-2.5 py-1 text-xs font-medium text-foreground shadow-xs backdrop-blur-sm dark:shadow-none"
-			>
-				<IconLoader2 class="size-3.5 animate-spin text-primary" aria-hidden="true" />
-				<span>{loadingText}</span>
-			</div>
-		{:else if isBusy}
+		{#if isBusy && !hasCachedImage}
 			<div
 				class="flex w-full flex-col items-center justify-center gap-3"
 				role="status"
@@ -131,30 +156,54 @@
 				/>
 				<span class="sr-only">{loadingText}</span>
 			</div>
-		{:else if imageUrl}
-			{#if href}
+		{/if}
+
+		{#each layers as layer (layer.key)}
+			{#if layer.kind === 'ready' && href}
 				<a
 					{href}
 					title={linkTitle}
 					class="flex w-full items-center justify-center rounded-sm transition-opacity outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring"
 				>
 					<img
-						src={imageUrl}
+						src={layer.url}
 						{alt}
-						decoding="sync"
+						decoding="async"
 						fetchpriority="high"
 						class="max-h-120 max-w-full object-contain"
 					/>
 				</a>
 			{:else}
 				<img
-					src={imageUrl}
-					{alt}
-					decoding="sync"
-					fetchpriority="high"
-					class="max-h-120 max-w-full object-contain"
+					src={layer.url}
+					alt={layer.kind === 'pending' ? '' : alt}
+					aria-hidden={layer.kind === 'pending' ? true : undefined}
+					decoding="async"
+					fetchpriority={layer.kind === 'dimmed' ? undefined : 'high'}
+					class={layer.kind === 'pending'
+						? 'pointer-events-none absolute max-h-120 max-w-full object-contain opacity-0'
+						: layer.kind === 'dimmed'
+							? 'max-h-120 max-w-full object-contain opacity-45 transition-opacity duration-150'
+							: 'max-h-120 max-w-full object-contain'}
+					onload={layer.kind === 'pending'
+						? () => onPendingLoad?.(layer.url, layer.revision)
+						: undefined}
+					onerror={layer.kind === 'pending'
+						? () => onPendingError?.(layer.url, layer.revision)
+						: undefined}
 				/>
 			{/if}
+		{/each}
+
+		{#if isBusy && hasCachedImage}
+			<div
+				role="status"
+				aria-live="polite"
+				class="pointer-events-none absolute top-3 right-3 inline-flex items-center gap-1.5 rounded-full border border-border bg-background/90 px-2.5 py-1 text-xs font-medium text-foreground shadow-xs backdrop-blur-sm dark:shadow-none"
+			>
+				<IconLoader2 class="size-3.5 animate-spin text-primary" aria-hidden="true" />
+				<span>{loadingText}</span>
+			</div>
 		{/if}
 	</div>
 {/if}
