@@ -1,5 +1,9 @@
 mod palette;
 mod snake;
+#[expect(
+    dead_code,
+    reason = "time::human_time is retained without editing src/time.rs; heatmap titles stream directly"
+)]
 mod time;
 mod utils;
 mod validation;
@@ -37,19 +41,16 @@ use metrics::{counter, histogram};
 
 use serde::Deserialize;
 
+use moka::future::Cache;
+
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use utoipa_scalar::{Scalar, Servable};
 
-use svg::Document;
-use svg::node::element::{Group, Rectangle, Style, Text, Title};
-
-use moka::future::Cache;
-
-use crate::palette::{Color, Palette, level_index, resolve_theme_palettes};
+use crate::palette::{Color, level_index, resolve_theme_palettes};
 use crate::time::{create_timezone_date, generate_date_range, process_span_into_buckets};
-use crate::utils::{build_headers, format_cell_label, format_color, validate_ranges};
+use crate::utils::{build_headers, push_usize, validate_ranges, write_cell_label_xml};
 use crate::validation::{
     resolve_date_range, validate_heatmap_cell_size, validate_id, validate_padding,
     validate_rounding, validate_snake_cell_size, validate_snake_color, validate_snake_dot_size,
@@ -252,8 +253,86 @@ fn accepts_encoding(headers: &AxumHeaderMap, encoding: &str) -> bool {
         })
 }
 
-fn color_hex(c: Color) -> String {
-    format_color(c.0, c.1, c.2)
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+#[derive(Clone, Copy)]
+struct HexColor {
+    buf: [u8; 7],
+    len: u8,
+}
+
+impl HexColor {
+    #[inline(always)]
+    fn from_color(c: Color) -> Self {
+        let (r, g, b) = c;
+        if r.is_multiple_of(17) && g.is_multiple_of(17) && b.is_multiple_of(17) {
+            Self {
+                buf: [
+                    b'#',
+                    HEX_DIGITS[(r / 17) as usize],
+                    HEX_DIGITS[(g / 17) as usize],
+                    HEX_DIGITS[(b / 17) as usize],
+                    0,
+                    0,
+                    0,
+                ],
+                len: 4,
+            }
+        } else {
+            Self {
+                buf: [
+                    b'#',
+                    HEX_DIGITS[(r >> 4) as usize],
+                    HEX_DIGITS[(r & 0x0f) as usize],
+                    HEX_DIGITS[(g >> 4) as usize],
+                    HEX_DIGITS[(g & 0x0f) as usize],
+                    HEX_DIGITS[(b >> 4) as usize],
+                    HEX_DIGITS[(b & 0x0f) as usize],
+                ],
+                len: 7,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn as_str(&self) -> &str {
+        // SAFETY: buf[..len] is always ASCII '#' followed by lowercase hex digits.
+        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len as usize]) }
+    }
+}
+
+struct StackFmt {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackFmt {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 32],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: write_str only accepts valid UTF-8 &str chunks.
+        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) }
+    }
+}
+
+impl Write for StackFmt {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = self.buf.len() - self.len;
+        if bytes.len() > avail {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
 }
 
 fn svg_to_png(svg_str: &str) -> Result<Bytes, String> {
@@ -514,16 +593,6 @@ impl ParamError {
             .record(self.request_start.elapsed().as_secs_f64());
         (self.status, self.client_message).into_response()
     }
-}
-
-struct SvgLayout {
-    weekday_width: usize,
-    month_height: usize,
-    grid_height: usize,
-    legend_box_size: usize,
-    legend_width: usize,
-    total_width: usize,
-    has_dynamic_theme: bool,
 }
 
 fn cache_entry_weight<K>(_key: &K, value: &Bytes) -> u32 {
@@ -952,92 +1021,183 @@ fn create_svg_document(
     let total_width = (weekday_width + grid_width).max(if show_labels { legend_width } else { 0 });
     let total_height = month_height + grid_height + legend_height;
 
-    let mut document = Document::new()
-        .set("width", total_width)
-        .set("height", total_height)
-        .set("viewBox", format!("0 0 {} {}", total_width, total_height));
-
-    let max_duration = all_dates
-        .iter()
-        .map(|date| *day_buckets.get(date).unwrap_or(&0))
-        .max()
-        .unwrap_or(0);
-
-    let (palette, dark_palette) = resolve_theme_palettes(&params.theme);
-    let text_color_str = color_hex(palette.text_color());
-    let has_dynamic_theme = dark_palette.is_some();
-    let layout = SvgLayout {
-        weekday_width,
-        month_height,
-        grid_height,
-        legend_box_size,
-        legend_width,
-        total_width,
-        has_dynamic_theme,
+    const STACK_DAYS: usize = 370;
+    let mut stack_secs = [0u32; STACK_DAYS];
+    let mut heap_secs: Vec<u32>;
+    let secs_slice: &mut [u32] = if all_dates.len() <= STACK_DAYS {
+        &mut stack_secs[..all_dates.len()]
+    } else {
+        heap_secs = vec![0u32; all_dates.len()];
+        &mut heap_secs
     };
 
-    if let Some(dp) = dark_palette {
-        let mut css = format!(
-            "@media(prefers-color-scheme:dark){{.t{{fill:{}}}",
-            color_hex(dp.text_color())
-        );
-        for (i, c) in dp.all_colors().iter().enumerate() {
-            let _ = write!(css, ".l{i}{{fill:{}}}", color_hex(*c));
+    // Look up each date once to both compute max_duration and populate cell values.
+    let mut max_duration = 0u32;
+    if !day_buckets.is_empty() {
+        for (slot, date) in secs_slice.iter_mut().zip(all_dates.iter()) {
+            let s = day_buckets.get(date).copied().unwrap_or(0);
+            *slot = s;
+            if s > max_duration {
+                max_duration = s;
+            }
         }
-        css.push('}');
-        document = document.add(Style::new(css));
     }
 
+    let (palette, dark_palette) = resolve_theme_palettes(&params.theme);
+    let has_dynamic_theme = dark_palette.is_some();
+    let text_color = HexColor::from_color(palette.text_color());
+    let text_color_str = text_color.as_str();
+    let palette_colors = palette.all_colors();
+    let hex_colors: [HexColor; 5] = [
+        HexColor::from_color(palette_colors[0]),
+        HexColor::from_color(palette_colors[1]),
+        HexColor::from_color(palette_colors[2]),
+        HexColor::from_color(palette_colors[3]),
+        HexColor::from_color(palette_colors[4]),
+    ];
+
+    let est_per_cell = if has_dynamic_theme { 132 } else { 120 };
+    let est_labels = if show_labels { 3072 } else { 0 };
+    let est_style = if has_dynamic_theme { 160 } else { 0 };
+    let mut out =
+        String::with_capacity(128 + est_style + est_labels + all_dates.len() * est_per_cell);
+
+    out.push_str("<svg width=\"");
+    push_usize(&mut out, total_width);
+    out.push_str("\" height=\"");
+    push_usize(&mut out, total_height);
+    out.push_str("\" viewBox=\"0 0 ");
+    push_usize(&mut out, total_width);
+    out.push(' ');
+    push_usize(&mut out, total_height);
+    out.push_str("\" xmlns=\"http://www.w3.org/2000/svg\">");
+
+    if let Some(dp) = dark_palette {
+        out.push_str("<style>@media(prefers-color-scheme:dark){.t{fill:");
+        out.push_str(HexColor::from_color(dp.text_color()).as_str());
+        out.push('}');
+        for (i, c) in dp.all_colors().iter().enumerate() {
+            out.push_str(".l");
+            out.push((b'0' + i as u8) as char);
+            out.push_str("{fill:");
+            out.push_str(HexColor::from_color(*c).as_str());
+            out.push('}');
+        }
+        out.push_str("}</style>");
+    }
+
+    let step = cell_size + padding;
+
     if show_labels {
-        document = document.add(create_month_labels(
+        write_month_labels(
+            &mut out,
             all_dates,
             start_offset,
-            &text_color_str,
+            text_color_str,
             has_dynamic_theme,
-            cell_size,
-            padding,
+            step,
             weekday_width,
-        ));
-
-        document = document.add(create_weekday_labels(
-            &text_color_str,
+        );
+        write_weekday_labels(
+            &mut out,
+            text_color_str,
             has_dynamic_theme,
             cell_size,
-            padding,
+            step,
             month_height,
-        ));
+        );
     }
 
-    for (i, date) in all_dates.iter().enumerate() {
-        document = document.add(create_cell_rectangle(
-            i + start_offset,
-            date,
-            day_buckets,
-            max_duration,
-            ranges,
-            palette,
-            params,
-            &layout,
-        ));
+    let radius = (params.rounding.min(100) as f32 / 200.0) * cell_size as f32;
+    let mut radius_fmt = StackFmt::new();
+    let _ = write!(radius_fmt, "{radius}");
+    let radius_str = radius_fmt.as_str();
+
+    let mut cs_fmt = StackFmt::new();
+    push_usize_to_stack(&mut cs_fmt, cell_size);
+    let cs_str = cs_fmt.as_str();
+
+    for (i, (date, &seconds)) in all_dates.iter().zip(secs_slice.iter()).enumerate() {
+        let slot = i + start_offset;
+        let col = slot / DEFAULT_ROWS;
+        let row = slot % DEFAULT_ROWS;
+        let x = weekday_width + col * step;
+        let y = month_height + row * step;
+
+        let level = level_index(seconds, max_duration, ranges);
+        let fill_str = hex_colors[level].as_str();
+
+        // Keep width/height/rx/ry as XML attributes so usvg 0.47 renders PNGs properly.
+        out.push_str("<rect x=\"");
+        push_usize(&mut out, x);
+        out.push_str("\" y=\"");
+        push_usize(&mut out, y);
+        out.push_str("\" width=\"");
+        out.push_str(cs_str);
+        out.push_str("\" height=\"");
+        out.push_str(cs_str);
+        out.push_str("\" fill=\"");
+        out.push_str(fill_str);
+        out.push_str("\" rx=\"");
+        out.push_str(radius_str);
+        out.push_str("\" ry=\"");
+        out.push_str(radius_str);
+        if has_dynamic_theme {
+            out.push_str("\" class=\"l");
+            out.push((b'0' + level as u8) as char);
+        }
+        out.push_str("\"><title>");
+        write_cell_label_xml(&mut out, date, seconds);
+        out.push_str("</title></rect>");
     }
 
     if show_labels {
-        document = document.add(create_legend(palette, &text_color_str, &layout));
+        write_legend(
+            &mut out,
+            &hex_colors,
+            text_color_str,
+            has_dynamic_theme,
+            month_height,
+            grid_height,
+            total_width,
+            legend_width,
+            legend_box_size,
+        );
     }
 
-    document.to_string()
+    out.push_str("</svg>");
+    out
 }
 
-fn create_month_labels(
+#[inline]
+fn push_usize_to_stack(fmt: &mut StackFmt, mut n: usize) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    if n == 0 {
+        fmt.buf[0] = b'0';
+        fmt.len = 1;
+        return;
+    }
+    while n > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let slice = &tmp[i..];
+    fmt.buf[..slice.len()].copy_from_slice(slice);
+    fmt.len = slice.len();
+}
+
+fn write_month_labels(
+    out: &mut String,
     all_dates: &[NaiveDate],
     start_offset: usize,
     text_color: &str,
     has_dynamic_theme: bool,
-    cell_size: usize,
-    padding: usize,
+    step: usize,
     weekday_width: usize,
-) -> Group {
-    let mut group = Group::new();
+) {
+    out.push_str("<g>");
     let mut last_month: Option<u32> = None;
     let mut last_col: Option<usize> = None;
 
@@ -1054,137 +1214,118 @@ fn create_month_labels(
                     continue;
                 }
                 last_col = Some(col);
-                let x = weekday_width + col * (cell_size + padding);
+                let x = weekday_width + col * step;
                 let label = MONTH_LABELS[(month - 1) as usize];
-                let mut text = Text::new(label)
-                    .set("x", x)
-                    .set("y", 10)
-                    .set("fill", text_color)
-                    .set("font-size", "10px")
-                    .set("font-family", FONT_FAMILY);
+                out.push_str("<text x=\"");
+                push_usize(out, x);
+                out.push_str("\" y=\"10\" fill=\"");
+                out.push_str(text_color);
+                out.push_str("\" font-size=\"10px\" font-family=\"");
+                out.push_str(FONT_FAMILY);
                 if has_dynamic_theme {
-                    text = text.set("class", "t");
+                    out.push_str("\" class=\"t");
                 }
-                group = group.add(text);
+                out.push_str("\">");
+                out.push_str(label);
+                out.push_str("</text>");
             }
         }
     }
-    group
+    out.push_str("</g>");
 }
 
-fn create_weekday_labels(
+fn write_weekday_labels(
+    out: &mut String,
     text_color: &str,
     has_dynamic_theme: bool,
     cell_size: usize,
-    padding: usize,
+    step: usize,
     month_height: usize,
-) -> Group {
-    let mut group = Group::new();
-
+) {
+    out.push_str("<g>");
     for (row, label) in WEEKDAY_LABELS {
-        let y = (month_height + row * (cell_size + padding)) as f32 + cell_size as f32 / 2.0 + 3.5;
-        let mut text = Text::new(label)
-            .set("x", 0)
-            .set("y", y)
-            .set("fill", text_color)
-            .set("font-size", "10px")
-            .set("font-family", FONT_FAMILY);
+        let y = (month_height + row * step) as f32 + cell_size as f32 / 2.0 + 3.5;
+        out.push_str("<text x=\"0\" y=\"");
+        let _ = write!(out, "{y}");
+        out.push_str("\" fill=\"");
+        out.push_str(text_color);
+        out.push_str("\" font-size=\"10px\" font-family=\"");
+        out.push_str(FONT_FAMILY);
         if has_dynamic_theme {
-            text = text.set("class", "t");
+            out.push_str("\" class=\"t");
         }
-        group = group.add(text);
+        out.push_str("\">");
+        out.push_str(label);
+        out.push_str("</text>");
     }
-    group
-}
-
-fn create_legend(palette: &Palette, text_color: &str, layout: &SvgLayout) -> Group {
-    let mut group = Group::new();
-    let legend_y = layout.month_height + layout.grid_height + 6;
-    let legend_start_x = layout.total_width.saturating_sub(layout.legend_width);
-
-    let mut less_text = Text::new("Less")
-        .set("x", legend_start_x)
-        .set("y", legend_y + layout.legend_box_size.saturating_sub(1))
-        .set("fill", text_color)
-        .set("font-size", "10px")
-        .set("font-family", FONT_FAMILY);
-    if layout.has_dynamic_theme {
-        less_text = less_text.set("class", "t");
-    }
-    group = group.add(less_text);
-
-    let colors = palette.all_colors();
-    let box_start_x = legend_start_x + 28;
-    for (i, color) in colors.iter().enumerate() {
-        let mut rect = Rectangle::new()
-            .set("x", box_start_x + i * (layout.legend_box_size + 2))
-            .set("y", legend_y)
-            .set("width", layout.legend_box_size)
-            .set("height", layout.legend_box_size)
-            .set("fill", color_hex(*color))
-            .set("rx", 2)
-            .set("ry", 2);
-        if layout.has_dynamic_theme {
-            rect = rect.set("class", format!("l{i}"));
-        }
-        group = group.add(rect);
-    }
-
-    let mut more_text = Text::new("More")
-        .set("x", box_start_x + 5 * (layout.legend_box_size + 2) + 2)
-        .set("y", legend_y + layout.legend_box_size.saturating_sub(1))
-        .set("fill", text_color)
-        .set("font-size", "10px")
-        .set("font-family", FONT_FAMILY);
-    if layout.has_dynamic_theme {
-        more_text = more_text.set("class", "t");
-    }
-    group = group.add(more_text);
-
-    group
+    out.push_str("</g>");
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Internal SVG cell builder keeps geometry parameters explicit without heap indirection"
+    reason = "Internal SVG legend writer keeps layout parameters explicit without heap indirection"
 )]
-fn create_cell_rectangle(
-    slot: usize,
-    date: &NaiveDate,
-    day_buckets: &DayBuckets,
-    max_duration: u32,
-    ranges: &[u32],
-    palette: &Palette,
-    params: &SvgParams,
-    layout: &SvgLayout,
-) -> Rectangle {
-    let cell_size = params.cell_size;
-    let padding = params.padding;
-    let radius = (params.rounding.min(100) as f32 / 200.0) * cell_size as f32;
+fn write_legend(
+    out: &mut String,
+    hex_colors: &[HexColor; 5],
+    text_color: &str,
+    has_dynamic_theme: bool,
+    month_height: usize,
+    grid_height: usize,
+    total_width: usize,
+    legend_width: usize,
+    legend_box_size: usize,
+) {
+    out.push_str("<g>");
+    let legend_y = month_height + grid_height + 6;
+    let legend_start_x = total_width.saturating_sub(legend_width);
+    let text_y = legend_y + legend_box_size.saturating_sub(1);
 
-    let seconds = *day_buckets.get(date).unwrap_or(&0);
-    let col = slot / DEFAULT_ROWS;
-    let row = slot % DEFAULT_ROWS;
-    let x = layout.weekday_width + col * (cell_size + padding);
-    let y = layout.month_height + row * (cell_size + padding);
+    out.push_str("<text x=\"");
+    push_usize(out, legend_start_x);
+    out.push_str("\" y=\"");
+    push_usize(out, text_y);
+    out.push_str("\" fill=\"");
+    out.push_str(text_color);
+    out.push_str("\" font-size=\"10px\" font-family=\"");
+    out.push_str(FONT_FAMILY);
+    if has_dynamic_theme {
+        out.push_str("\" class=\"t");
+    }
+    out.push_str("\">Less</text>");
 
-    let level = level_index(seconds, max_duration, ranges);
-    let color_str = color_hex(palette.all_colors()[level]);
-    let label = format_cell_label(date, seconds);
-
-    let mut rect = Rectangle::new()
-        .set("x", x)
-        .set("y", y)
-        .set("width", cell_size)
-        .set("height", cell_size)
-        .set("fill", color_str)
-        .set("rx", radius)
-        .set("ry", radius);
-    if layout.has_dynamic_theme {
-        rect = rect.set("class", format!("l{level}"));
+    let box_start_x = legend_start_x + 28;
+    for (i, hex) in hex_colors.iter().enumerate() {
+        out.push_str("<rect x=\"");
+        push_usize(out, box_start_x + i * (legend_box_size + 2));
+        out.push_str("\" y=\"");
+        push_usize(out, legend_y);
+        out.push_str("\" width=\"");
+        push_usize(out, legend_box_size);
+        out.push_str("\" height=\"");
+        push_usize(out, legend_box_size);
+        out.push_str("\" fill=\"");
+        out.push_str(hex.as_str());
+        out.push_str("\" rx=\"2\" ry=\"2");
+        if has_dynamic_theme {
+            out.push_str("\" class=\"l");
+            out.push((b'0' + i as u8) as char);
+        }
+        out.push_str("\"/>");
     }
 
-    rect.add(Title::new(&label))
+    out.push_str("<text x=\"");
+    push_usize(out, box_start_x + 5 * (legend_box_size + 2) + 2);
+    out.push_str("\" y=\"");
+    push_usize(out, text_y);
+    out.push_str("\" fill=\"");
+    out.push_str(text_color);
+    out.push_str("\" font-size=\"10px\" font-family=\"");
+    out.push_str(FONT_FAMILY);
+    if has_dynamic_theme {
+        out.push_str("\" class=\"t");
+    }
+    out.push_str("\">More</text></g>");
 }
 
 fn is_slack_user_agent(headers: &AxumHeaderMap) -> bool {
@@ -2147,5 +2288,69 @@ mod tests {
         let pixmap = resvg::tiny_skia::Pixmap::decode_png(&png).unwrap();
         let visible_pixels = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
         assert!(visible_pixels > 0);
+    }
+
+    #[test]
+    fn write_cell_label_xml_formats_and_escapes_correctly() {
+        let fmt_label = |m: u32, d: u32, secs: u32| {
+            let mut out = String::new();
+            let date = NaiveDate::from_ymd_opt(2025, m, d).unwrap();
+            write_cell_label_xml(&mut out, &date, secs);
+            out
+        };
+
+        assert_eq!(fmt_label(1, 1, 0), "No activity on January 1st");
+        assert_eq!(fmt_label(1, 2, 42), "&lt;1m on January 2nd");
+        assert_eq!(fmt_label(1, 3, 1800), "30m on January 3rd");
+        assert_eq!(fmt_label(1, 4, 1830), "30m 30s on January 4th");
+        assert_eq!(fmt_label(2, 11, 3600), "1h on February 11th");
+        assert_eq!(fmt_label(3, 12, 5430), "1h 30m on March 12th");
+        assert_eq!(fmt_label(12, 13, 0), "No activity on December 13th");
+        assert_eq!(fmt_label(5, 21, 60), "1m on May 21st");
+        assert_eq!(fmt_label(5, 22, 60), "1m on May 22nd");
+        assert_eq!(fmt_label(5, 23, 60), "1m on May 23rd");
+    }
+
+    #[test]
+    fn direct_heatmap_svg_preserves_titles_attributes_and_renders_png() {
+        let start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let end = start + chrono::Duration::days(30);
+        let dates = generate_date_range(start, end);
+        let mut buckets = DayBuckets::new();
+        buckets.insert(dates[1], 42);
+        buckets.insert(dates[5], 3660);
+        let ranges = [70u32, 30, 10];
+
+        for theme in ["dark", "auto"] {
+            let params = SvgParams {
+                theme: theme.to_string(),
+                labels: true,
+                cell_size: 10,
+                ..Default::default()
+            };
+            let svg = create_svg_document(&dates, &buckets, &ranges, &params);
+            assert!(svg.contains("<title>No activity on January 1st</title>"));
+            assert!(svg.contains("<title>&lt;1m on January 2nd</title>"));
+            assert!(svg.contains("<title>1h 1m on January 6th</title>"));
+            assert!(svg.contains("width=\"10\" height=\"10\""));
+            assert!(svg.contains("rx=\"1\" ry=\"1\""));
+            assert!(!svg.contains("rect{"));
+
+            let tree = resvg::usvg::Tree::from_str(&svg, &SVG_OPTIONS).expect("valid SVG");
+            let size = tree.size();
+            let width = size.width().ceil() as u32;
+            let height = size.height().ceil() as u32;
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).unwrap();
+            resvg::render(
+                &tree,
+                resvg::usvg::Transform::default(),
+                &mut pixmap.as_mut(),
+            );
+            assert!(
+                pixmap.data().iter().any(|&b| b != 0),
+                "PNG must be non-blank"
+            );
+            assert!(!pixmap.encode_png().unwrap().is_empty());
+        }
     }
 }
