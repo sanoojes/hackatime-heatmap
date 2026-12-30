@@ -18,6 +18,9 @@ use crate::palette::{level_index, resolve_theme_palettes};
 
 const DEFAULT_ROWS: usize = 7;
 const DEFAULT_COLS: usize = 53;
+pub const DEFAULT_SNAKE_CELL_SIZE: u32 = 14;
+pub const DEFAULT_SNAKE_SPEED_MS: u64 = 120;
+pub const DEFAULT_SNAKE_COLOR: &str = "#7c3aed";
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Hash, Clone, utoipa::IntoParams)]
 #[serde(default)]
@@ -60,6 +63,28 @@ impl Default for SnakeParams {
             snake_color: None,
             year: None,
         }
+    }
+}
+
+impl SnakeParams {
+    /// Canonicalize omitted defaults so equivalent requests share one cache key.
+    pub fn canonicalize_defaults(&mut self) {
+        let cell_size = self
+            .cell_size
+            .unwrap_or(DEFAULT_SNAKE_CELL_SIZE)
+            .clamp(1, 50);
+        self.cell_size = Some(cell_size);
+        self.dot_size = self.dot_size.map(|d| d.min(cell_size));
+        if self.dot_size.is_none() && (cell_size * 3).is_multiple_of(4) {
+            self.dot_size = Some(cell_size * 3 / 4);
+        }
+        self.speed = Some(self.speed.unwrap_or(DEFAULT_SNAKE_SPEED_MS).clamp(20, 1000));
+        self.snake_color = Some(
+            self.snake_color
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| DEFAULT_SNAKE_COLOR.to_string()),
+        );
     }
 }
 
@@ -107,17 +132,20 @@ pub fn generate_snake_animation_svg(
 
     let (palette, dark_palette) = resolve_theme_palettes(&params.theme);
 
-    let cell_size = (params.cell_size.unwrap_or(14) as f32).clamp(1.0, 50.0);
+    let cell_size = (params.cell_size.unwrap_or(DEFAULT_SNAKE_CELL_SIZE) as f32).clamp(1.0, 50.0);
     let dot_size = params
         .dot_size
         .map_or(cell_size * 0.75, |d| (d as f32).clamp(0.5, cell_size));
-    let step_duration_ms = params.speed.unwrap_or(120).clamp(20, 1000);
+    let step_duration_ms = params
+        .speed
+        .unwrap_or(DEFAULT_SNAKE_SPEED_MS)
+        .clamp(20, 1000);
 
     let color_snake = params
         .snake_color
         .as_deref()
         .and_then(validate_css_color)
-        .unwrap_or("#7c3aed")
+        .unwrap_or(DEFAULT_SNAKE_COLOR)
         .to_string();
 
     let draw_options = DrawOptions {
