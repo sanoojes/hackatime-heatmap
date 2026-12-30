@@ -2,9 +2,101 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use super::point::{AROUND4, Point};
-use super::search::SearchScratch;
+use super::search::{NO_PARENT, SearchScratch};
 use super::tunnel::get_tunnel_path;
 use super::types::{Grid, SNAKE_LEN, Snake};
+
+#[inline]
+fn hits_initial_body_at_step(snake0: Snake, nx: i32, ny: i32, step: u32) -> bool {
+    let step = step as usize;
+    if step >= SNAKE_LEN - 1 {
+        return false;
+    }
+    let last_occupied = SNAKE_LEN - 1 - step;
+    snake0.cells[1..=last_occupied]
+        .iter()
+        .any(|c| c.x == nx && c.y == ny)
+}
+
+fn reconstruct_snake_path(
+    snake0: Snake,
+    cell_nodes: &[(i32, i32, usize)],
+    end_idx: usize,
+) -> Vec<Snake> {
+    let mut points = Vec::new();
+    let mut curr = end_idx;
+    while curr != NO_PARENT {
+        let (x, y, parent) = cell_nodes[curr];
+        if parent != NO_PARENT {
+            points.push(Point::new(x, y));
+        }
+        curr = parent;
+    }
+    points.reverse();
+
+    let mut path = Vec::with_capacity(points.len());
+    let mut s = snake0;
+    for p in points {
+        let dx = p.x - s.head_x();
+        let dy = p.y - s.head_y();
+        debug_assert!(!s.will_self_collide(dx, dy));
+        s = s.next(dx, dy);
+        path.push(s);
+    }
+    path
+}
+
+fn get_path_to_tunnel_start_cell_bfs(
+    grid: &Grid,
+    snake0: Snake,
+    target: Point,
+    tunnel_tail: &[Point],
+    scratch: &mut SearchScratch,
+) -> Option<Vec<Snake>> {
+    scratch.begin_cell_bfs();
+    let head = snake0.head();
+    scratch.visit_cell(head.x, head.y);
+    scratch.cell_nodes.push((head.x, head.y, NO_PARENT));
+    scratch.cell_queue.push_back((0, 0));
+
+    while let Some((curr_idx, depth)) = scratch.cell_queue.pop_front() {
+        let (cx, cy, _) = scratch.cell_nodes[curr_idx];
+        let next_step = depth + 1;
+
+        for a in AROUND4 {
+            let nx = cx + a.x;
+            let ny = cy + a.y;
+
+            if hits_initial_body_at_step(snake0, nx, ny, next_step) {
+                continue;
+            }
+
+            if nx == target.x && ny == target.y {
+                let mut path = reconstruct_snake_path(snake0, &scratch.cell_nodes, curr_idx);
+                let prev = path.last().copied().unwrap_or(snake0);
+                if !prev.will_self_collide(a.x, a.y) {
+                    let final_snake = prev.next(a.x, a.y);
+                    if can_follow_prefix(final_snake, tunnel_tail) {
+                        path.push(final_snake);
+                        return Some(path);
+                    }
+                }
+                continue;
+            }
+
+            if grid.is_inside_large(2, nx, ny)
+                && grid.is_empty_safe(nx, ny)
+                && scratch.visit_cell(nx, ny)
+            {
+                let next_idx = scratch.cell_nodes.len();
+                scratch.cell_nodes.push((nx, ny, curr_idx));
+                scratch.cell_queue.push_back((next_idx, next_step));
+            }
+        }
+    }
+
+    None
+}
 
 #[derive(Clone, Copy)]
 struct AStarNode {
@@ -69,6 +161,12 @@ pub(crate) fn get_path_to_tunnel_start(
 ) -> Option<Vec<Snake>> {
     if snake0.head() == target && can_follow_prefix(snake0, tunnel_tail) {
         return Some(Vec::new());
+    }
+
+    if let Some(path) =
+        get_path_to_tunnel_start_cell_bfs(grid, snake0, target, tunnel_tail, scratch)
+    {
+        return Some(path);
     }
 
     scratch.begin_search();

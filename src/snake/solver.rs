@@ -1,18 +1,89 @@
-use std::collections::VecDeque;
-
 use super::outside::Outside;
 use super::pathfinding::{get_path_to_pose_with_scratch, get_path_to_tunnel_start};
 use super::point::{AROUND4, Point};
-use super::search::SearchScratch;
+use super::search::{NO_PARENT, SearchScratch};
 use super::tunnel::{
     TunnelPriority, get_best_tunnel_with_scratch, get_priority_with_scratch, get_tunnel_path,
 };
-use super::types::{Grid, Snake};
+use super::types::{Grid, SNAKE_LEN, Snake};
 
-#[derive(Clone, Copy)]
-struct BfsNode {
-    snake: Snake,
-    parent: Option<usize>,
+#[inline]
+fn hits_initial_body_at_step(snake0: Snake, nx: i32, ny: i32, step: u32) -> bool {
+    let step = step as usize;
+    if step >= SNAKE_LEN - 1 {
+        return false;
+    }
+    let last_occupied = SNAKE_LEN - 1 - step;
+    snake0.cells[1..=last_occupied]
+        .iter()
+        .any(|c| c.x == nx && c.y == ny)
+}
+
+fn get_path_to_next_point_cell_bfs(
+    grid: &Grid,
+    snake0: Snake,
+    color: u8,
+    remaining_targets: &mut usize,
+    scratch: &mut SearchScratch,
+) -> Option<Vec<Snake>> {
+    let head = snake0.head();
+    if scratch.unmark_grid(head.x, head.y) {
+        *remaining_targets -= 1;
+        return Some(Vec::new());
+    }
+
+    scratch.begin_cell_bfs();
+    scratch.visit_cell(head.x, head.y);
+    scratch.cell_nodes.push((head.x, head.y, NO_PARENT));
+    scratch.cell_queue.push_back((0, 0));
+
+    while let Some((curr_idx, depth)) = scratch.cell_queue.pop_front() {
+        let (cx, cy, _) = scratch.cell_nodes[curr_idx];
+        let next_step = depth + 1;
+
+        for a in AROUND4 {
+            let nx = cx + a.x;
+            let ny = cy + a.y;
+
+            if grid.is_inside_large(2, nx, ny)
+                && !hits_initial_body_at_step(snake0, nx, ny, next_step)
+                && grid.get_color_safe(nx, ny) <= color
+                && scratch.visit_cell(nx, ny)
+            {
+                let next_idx = scratch.cell_nodes.len();
+                scratch.cell_nodes.push((nx, ny, curr_idx));
+
+                if scratch.unmark_grid(nx, ny) {
+                    *remaining_targets -= 1;
+                    let mut points = Vec::new();
+                    let mut c = next_idx;
+                    while c != NO_PARENT {
+                        let (x, y, parent) = scratch.cell_nodes[c];
+                        if parent != NO_PARENT {
+                            points.push(Point::new(x, y));
+                        }
+                        c = parent;
+                    }
+                    points.reverse();
+
+                    let mut path = Vec::with_capacity(points.len());
+                    let mut s = snake0;
+                    for p in points {
+                        let dx = p.x - s.head_x();
+                        let dy = p.y - s.head_y();
+                        debug_assert!(!s.will_self_collide(dx, dy));
+                        s = s.next(dx, dy);
+                        path.push(s);
+                    }
+                    return Some(path);
+                }
+
+                scratch.cell_queue.push_back((next_idx, next_step));
+            }
+        }
+    }
+
+    None
 }
 
 fn get_path_to_next_point(
@@ -26,32 +97,36 @@ fn get_path_to_next_point(
         return None;
     }
 
+    if let Some(path) =
+        get_path_to_next_point_cell_bfs(grid, snake0, color, remaining_targets, scratch)
+    {
+        return Some(path);
+    }
+
     scratch.begin_search();
     scratch.try_visit(snake0, 0);
 
-    let mut nodes: Vec<BfsNode> = Vec::with_capacity(256);
-    let mut queue: VecDeque<usize> = VecDeque::with_capacity(256);
+    scratch.bfs_nodes.clear();
+    scratch.bfs_queue.clear();
 
-    nodes.push(BfsNode {
-        snake: snake0,
-        parent: None,
-    });
-    queue.push_back(0);
+    scratch.bfs_nodes.push((snake0, NO_PARENT));
+    scratch.bfs_queue.push_back(0);
 
-    while let Some(curr_idx) = queue.pop_front() {
-        let current_snake = nodes[curr_idx].snake;
+    while let Some(curr_idx) = scratch.bfs_queue.pop_front() {
+        let current_snake = scratch.bfs_nodes[curr_idx].0;
         let head = current_snake.head();
 
         if scratch.unmark_grid(head.x, head.y) {
             *remaining_targets -= 1;
 
             let mut path = Vec::new();
-            let mut curr = Some(curr_idx);
-            while let Some(idx) = curr {
-                if nodes[idx].parent.is_some() {
-                    path.push(nodes[idx].snake);
+            let mut curr = curr_idx;
+            while curr != NO_PARENT {
+                let (s, parent) = scratch.bfs_nodes[curr];
+                if parent != NO_PARENT {
+                    path.push(s);
                 }
-                curr = nodes[idx].parent;
+                curr = parent;
             }
             path.reverse();
             return Some(path);
@@ -67,12 +142,9 @@ fn get_path_to_next_point(
             {
                 let nsnake = current_snake.next(a.x, a.y);
                 if scratch.try_visit(nsnake, 0) {
-                    let next_idx = nodes.len();
-                    nodes.push(BfsNode {
-                        snake: nsnake,
-                        parent: Some(curr_idx),
-                    });
-                    queue.push_back(next_idx);
+                    let next_idx = scratch.bfs_nodes.len();
+                    scratch.bfs_nodes.push((nsnake, curr_idx));
+                    scratch.bfs_queue.push_back(next_idx);
                 }
             }
         }
@@ -269,7 +341,19 @@ fn clear_residual_colored_layer_with_scratch(
             let p = tunnels[i].point;
             if grid.is_empty_safe(p.x, p.y) {
                 tunnels.swap_remove(i);
-            } else if let Some(new_tunnel) =
+                continue;
+            }
+
+            let touched = tunnels[i]
+                .tunnel
+                .iter()
+                .any(|tp| grid.is_empty_safe(tp.x, tp.y));
+            if !touched {
+                i += 1;
+                continue;
+            }
+
+            if let Some(new_tunnel) =
                 get_best_tunnel_with_scratch(grid, outside, p.x, p.y, color, scratch)
             {
                 tunnels[i].priority = get_priority_with_scratch(grid, color, &new_tunnel, scratch);

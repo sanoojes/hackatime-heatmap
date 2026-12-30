@@ -130,3 +130,99 @@ pub fn generate_snake_animation_svg(
 
     create_snake_svg(&grid, &chain, palette, dark_palette, &draw_options)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::outside::Outside;
+    use super::point::Point;
+    use super::search::SearchScratch;
+    use super::solver::get_best_route;
+    use super::svg::{DrawOptions, create_snake_svg};
+    use super::tunnel::{get_best_tunnel_with_scratch, trim_tunnel_end};
+    use super::types::{Grid, SNAKE_LEN, Snake, default_snake};
+    use crate::palette::resolve_theme_palettes;
+
+    #[test]
+    fn trim_tunnel_end_removes_empty_and_duplicate_tail() {
+        let mut grid = Grid::new(5, 5);
+        grid.set_color(1, 1, 2);
+        grid.set_color(2, 1, 2);
+        grid.set_color(3, 1, 2);
+
+        let mut tunnel = vec![
+            Point::new(1, 1),
+            Point::new(2, 1),
+            Point::new(3, 1),
+            Point::new(1, 1), // duplicate
+            Point::new(4, 1), // empty
+        ];
+        trim_tunnel_end(&grid, &mut tunnel);
+        assert_eq!(
+            tunnel,
+            vec![Point::new(1, 1), Point::new(2, 1), Point::new(3, 1)]
+        );
+    }
+
+    #[test]
+    fn enclosed_cell_returns_no_escape_tunnel() {
+        let mut grid = Grid::new(5, 5);
+        for x in 0..5 {
+            for y in 0..5 {
+                let is_border = x == 0 || x == 4 || y == 0 || y == 4;
+                grid.set_color(x, y, if is_border { 4 } else { 1 });
+            }
+        }
+        let outside = Outside::new(&grid, 0);
+        let mut scratch = SearchScratch::new(grid.width, grid.height);
+        assert!(get_best_tunnel_with_scratch(&grid, &outside, 2, 2, 3, &mut scratch).is_none());
+    }
+
+    #[test]
+    fn shared_keyframes_used_for_closed_loop_and_no_redundant_dot_zero() {
+        let mut grid = Grid::new(10, 7);
+        grid.set_color(2, 2, 2);
+        grid.set_color(3, 2, 3);
+        grid.set_color(2, 3, 4);
+
+        let initial = default_snake();
+        let mut solve_grid = grid.clone();
+        let chain = get_best_route(&mut solve_grid, initial);
+
+        assert_eq!(chain.first(), chain.last());
+        for w in chain.windows(2) {
+            let dx = w[1].head_x() - w[0].head_x();
+            let dy = w[1].head_y() - w[0].head_y();
+            assert_eq!(dx.abs() + dy.abs(), 1);
+            assert!(!w[0].will_self_collide(dx, dy));
+        }
+
+        let (palette, dark) = resolve_theme_palettes("dark");
+        let svg = create_snake_svg(&grid, &chain, palette, dark, &DrawOptions::default());
+
+        assert!(svg.contains("@keyframes s0{"));
+        for part in 1..SNAKE_LEN {
+            assert!(!svg.contains(&format!("@keyframes s{part}{{")));
+            assert!(svg.contains(&format!(".s.s{part}{{")));
+            assert!(svg.contains("animation-name:s0;animation-delay:-"));
+        }
+        assert!(!svg.contains(".0px"));
+    }
+
+    #[test]
+    fn open_loop_falls_back_to_individual_snake_keyframes() {
+        let grid = Grid::new(6, 6);
+        let s0 = Snake::from_cells([
+            Point::new(0, 0),
+            Point::new(1, 0),
+            Point::new(2, 0),
+            Point::new(3, 0),
+        ]);
+        let s1 = s0.next(0, 1);
+        let s2 = s1.next(0, 1);
+        let (palette, dark) = resolve_theme_palettes("dark");
+        let svg = create_snake_svg(&grid, &[s0, s1, s2], palette, dark, &DrawOptions::default());
+        for part in 0..SNAKE_LEN {
+            assert!(svg.contains(&format!("@keyframes s{part}{{")));
+        }
+    }
+}
